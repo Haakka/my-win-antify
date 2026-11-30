@@ -15,13 +15,13 @@ import {
   Radio,
   Server,
   Settings,
-  Shield,
   Sun,
 } from "lucide-vue-next";
 import { useAppStore } from "@/stores/app";
 import { SKINS, useTheme } from "@/composables/useTheme";
 import { useI18n } from "@/i18n";
 import type { NavRouteId, ThemeMode } from "@/types";
+import AppLogo from "./AppLogo.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
 
 const store = useAppStore();
@@ -118,13 +118,7 @@ const sections: NavSection[] = [
         :class="collapsed ? 'justify-center gap-1' : 'justify-between px-2.5'"
       >
         <div class="flex min-w-0 items-center gap-2.5">
-          <div
-            class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-white shadow-sm"
-            style="background: linear-gradient(135deg, var(--accent), var(--accent-hover))"
-            title="MyWinAntify"
-          >
-            <Shield class="h-4 w-4" />
-          </div>
+          <AppLogo class="h-7 w-7 shrink-0 drop-shadow-xs" title="MyWinAntify" />
           <div v-if="!collapsed" class="min-w-0">
             <div class="truncate text-[14px] font-semibold tracking-tight text-gray-900">
               MyWinAntify
