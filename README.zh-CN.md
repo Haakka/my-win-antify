@@ -34,7 +34,7 @@
 > 首次运行后，程序只会在你自己的电脑上自动生成一份空白默认配置（`%ProgramData%\MyWinAntify\config.json`）。
 
 ### 使用步骤
-1. 前往本仓库 [Releases](../../releases) 页面下载 `MyWinAntify-v0.5.0-win-x64.zip`。
+1. 前往本仓库 [Releases](../../releases) 页面下载 `MyWinAntify-v0.5.1-win-x64.zip`。
 2. 将压缩包**完整解压到本地文件夹**（请勿直接在压缩包预览窗口中双击运行）。
 3. 双击运行 `MyWinAntify.exe`：
    - 启动时会弹出一次 Windows **管理员权限（UAC）授权提示**，点击「是」，桌面端会在后台静默拉起核心引擎（`core-service.exe`）并加载 WinDivert 驱动，无黑框弹窗。
@@ -50,7 +50,7 @@
 
 ---
 
-## 已实现特性（v0.5.0）
+## 已实现特性（v0.5.1）
 
 - **无虚拟网卡（非 TUN 模式）**：采用 WinDivert 2.2.2-A 官方签名驱动实现 `FLOW` + `NETWORK` 双层反射接管，不安装任何虚拟网卡，可与 Clash / FlClash / v2rayN 等工具和平共存。支持 IPv4 TCP + UDP（`SOCKS5 UDP ASSOCIATE`，上游不支持 UDP 时自动将 53 端口 DNS 回退为 DNS-over-TCP 防泄漏）及 IPv6 快速 TCP RST 回退。
 - **多上游协议支持**：支持 `SOCKS5`、`HTTP CONNECT`、`HTTPS CONNECT`（支持 TLS 证书校验与显式跳过开关 `skipTlsVerify`）以及「接口直连（Direct Interface）」（直接绑定指定本机网卡出口）。
@@ -93,7 +93,7 @@ npm run build
 # 3. 运行 Rust 工作区单元测试
 cargo test --workspace
 
-# 4. 打包 Windows x64 便携绿色版（生成 release/MyWinAntify-v0.5.0-win-x64.zip）
+# 4. 打包 Windows x64 便携绿色版（生成 release/MyWinAntify-v0.5.1-win-x64.zip）
 npm run package
 ```
 
