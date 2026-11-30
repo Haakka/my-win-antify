@@ -29,9 +29,56 @@ if ((Test-Path (Join-Path $W64DevkitBin "ar.exe")) -and -not $env:AR_x86_64_pc_w
 $PkgJson = Get-Content -LiteralPath (Join-Path $Root "package.json") -Raw -Encoding utf8 | ConvertFrom-Json
 $AppVersion = $PkgJson.version
 
+$StageRoot = Join-Path $Root "release"
+$AppDir = Join-Path $StageRoot "MyWinAntify"
+$ZipPath = Join-Path $StageRoot "MyWinAntify-v$AppVersion-win-x64.zip"
+
+function Assert-StagingDirUnlocked {
+    param([string]$TargetDir)
+    if (-not (Test-Path -LiteralPath $TargetDir)) { return }
+    $runningInStage = Get-Process -Name "MyWinAntify", "core-service" -ErrorAction SilentlyContinue | Where-Object {
+        try { $_.Path -and $_.Path.StartsWith($TargetDir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }
+    }
+    $lockedCore = $false
+    foreach ($candidate in @("MyWinAntify.exe", "core-service.exe", "WinDivert.dll", "WinDivert64.sys")) {
+        $full = Join-Path $TargetDir $candidate
+        if (Test-Path -LiteralPath $full) {
+            try {
+                $stream = [System.IO.File]::Open($full, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                $stream.Close()
+            } catch {
+                $lockedCore = $true
+                break
+            }
+        }
+    }
+    if ($runningInStage -or $lockedCore) {
+        throw "Staging directory '$TargetDir' is currently in use by a running MyWinAntify / core-service process. Please right-click the system tray icon -> '退出 MyWinAntify' first, then re-run 'npm run package'."
+    }
+}
+
+Assert-StagingDirUnlocked -TargetDir $AppDir
+
 Write-Host "[1/4] Typechecking frontend..." -ForegroundColor Cyan
 npm run typecheck
 if ($LASTEXITCODE -ne 0) { throw "npm run typecheck failed" }
+
+# tauri-build does not emit rerun-if-changed for icons/icon.ico; invalidate my-win-antify if icons changed.
+$IconIco = Join-Path $Root "src-tauri\icons\icon.ico"
+$IconPng = Join-Path $Root "src-tauri\icons\icon.png"
+$LatestIconTime = @($IconIco, $IconPng) |
+    Where-Object { Test-Path -LiteralPath $_ } |
+    ForEach-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } |
+    Sort-Object -Descending |
+    Select-Object -First 1
+$ResourceLib = Get-ChildItem -Path (Join-Path $Root "target\release\build\my-win-antify") -Filter "libresource.a" -Recurse -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTimeUtc -Descending |
+    Select-Object -First 1
+if ($LatestIconTime -and $ResourceLib -and ($LatestIconTime -gt $ResourceLib.LastWriteTimeUtc)) {
+    Write-Host "Icon assets are newer than cached Win32 resource; cleaning my-win-antify release cache..." -ForegroundColor Yellow
+    cargo clean -p my-win-antify --release
+    if ($LASTEXITCODE -ne 0) { throw "cargo clean -p my-win-antify --release failed" }
+}
 
 Write-Host "[2/4] Building MyWinAntify release executable (with embedded dist + icon)..." -ForegroundColor Cyan
 npx tauri build --no-bundle
@@ -41,9 +88,7 @@ Write-Host "[3/4] Building core-service release executable..." -ForegroundColor 
 cargo build --release -p core-service
 if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p core-service failed" }
 
-$StageRoot = Join-Path $Root "release"
-$AppDir = Join-Path $StageRoot "MyWinAntify"
-$ZipPath = Join-Path $StageRoot "MyWinAntify-v$AppVersion-win-x64.zip"
+Assert-StagingDirUnlocked -TargetDir $AppDir
 
 if (Test-Path -LiteralPath $AppDir) {
     Get-ChildItem -LiteralPath $AppDir -Force | Remove-Item -Recurse -Force
@@ -110,6 +155,11 @@ MyWinAntify v$AppVersion (Windows x64 便携绿色版)
 
 Write-Host "[4/4] Creating shareable ZIP archive..." -ForegroundColor Cyan
 Compress-Archive -Path $AppDir -DestinationPath $ZipPath -CompressionLevel Optimal -Force
+
+$Ie4uinit = Join-Path $env:SystemRoot "System32\ie4uinit.exe"
+if (Test-Path -LiteralPath $Ie4uinit) {
+    try { & $Ie4uinit -show | Out-Null } catch {}
+}
 
 Write-Host "`nPortable package staged at:" -ForegroundColor Green
 Get-ChildItem $AppDir | Select-Object Name, Length | Format-Table -AutoSize
