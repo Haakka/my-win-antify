@@ -5,15 +5,11 @@ use std::{
     slice,
 };
 
-use shared::{AppConfig, CurrentWifiInfo};
-use tokio::sync::Notify;
+use shared::{AppConfig, CurrentWifiInfo, WifiProfileRule};
 
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0800;
 const CONNECTED: u32 = 1;
 const CURRENT_CONNECTION: u32 = 7;
-const NOTIFICATION_SOURCE_ACM: u32 = 0x08;
-
-static CHANGED: Notify = Notify::const_new();
 
 type OpenHandle = unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut isize) -> u32;
 type EnumInterfaces = unsafe extern "system" fn(isize, *const c_void, *mut *mut c_void) -> u32;
@@ -24,16 +20,6 @@ type QueryInterface = unsafe extern "system" fn(
     *const c_void,
     *mut u32,
     *mut *mut c_void,
-    *mut u32,
-) -> u32;
-type Callback = unsafe extern "system" fn(*const c_void, *mut c_void);
-type RegisterNotification = unsafe extern "system" fn(
-    isize,
-    u32,
-    i32,
-    Option<Callback>,
-    *mut c_void,
-    *const c_void,
     *mut u32,
 ) -> u32;
 type FreeMemory = unsafe extern "system" fn(*mut c_void);
@@ -93,7 +79,7 @@ impl Drop for WlanMemory {
     }
 }
 
-pub(crate) struct Session {
+struct Session {
     handle: isize,
     enumerate: EnumInterfaces,
     query: QueryInterface,
@@ -103,7 +89,7 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub fn open(watch: bool) -> Option<Self> {
+    fn open() -> Option<Self> {
         let path: Vec<_> = "wlanapi.dll\0".encode_utf16().collect();
         let module = unsafe { LoadLibraryExW(path.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if module == 0 {
@@ -124,26 +110,11 @@ impl Session {
         let open = resolve!(c"WlanOpenHandle", OpenHandle);
         let enumerate = resolve!(c"WlanEnumInterfaces", EnumInterfaces);
         let query = resolve!(c"WlanQueryInterface", QueryInterface);
-        let register = resolve!(c"WlanRegisterNotification", RegisterNotification);
         let free = resolve!(c"WlanFreeMemory", FreeMemory);
         let close = resolve!(c"WlanCloseHandle", CloseHandle);
         let (mut version, mut handle) = (0, 0);
         if unsafe { open(2, ptr::null(), &mut version, &mut handle) } != 0 {
             return None;
-        }
-        if watch {
-            // Registration can fail independently of queries. Polling still runs.
-            unsafe {
-                register(
-                    handle,
-                    NOTIFICATION_SOURCE_ACM,
-                    1,
-                    Some(changed),
-                    ptr::null_mut(),
-                    ptr::null(),
-                    ptr::null_mut(),
-                )
-            };
         }
         Some(Self {
             handle,
@@ -155,7 +126,7 @@ impl Session {
         })
     }
 
-    pub fn current(&self) -> Option<CurrentWifiInfo> {
+    fn current(&self) -> Option<CurrentWifiInfo> {
         let mut data = ptr::null_mut();
         if unsafe { (self.enumerate)(self.handle, ptr::null(), &mut data) } != 0 {
             return None;
@@ -231,12 +202,10 @@ impl Drop for Session {
     }
 }
 
-unsafe extern "system" fn changed(_: *const c_void, _: *mut c_void) {
-    CHANGED.notify_one();
-}
-
-pub(crate) async fn notification() {
-    CHANGED.notified().await;
+pub(crate) fn query_current() -> CurrentWifiInfo {
+    Session::open()
+        .and_then(|session| session.current())
+        .unwrap_or_else(unavailable)
 }
 
 fn description(interface: &InterfaceInfo) -> String {
@@ -257,6 +226,21 @@ pub(crate) fn unavailable() -> CurrentWifiInfo {
     }
 }
 
+pub(crate) fn should_monitor(config: &AppConfig) -> bool {
+    config.automation.enabled && enabled_rules(config).next().is_some()
+}
+
+fn enabled_rules(config: &AppConfig) -> impl Iterator<Item = &WifiProfileRule> {
+    config.automation.wifi_rules.iter().filter(|rule| {
+        rule.enabled
+            && !rule.ssid.trim().is_empty()
+            && config
+                .profiles
+                .iter()
+                .any(|profile| profile.id == rule.profile_id)
+    })
+}
+
 pub(crate) fn profile_to_activate<'a>(
     config: &'a AppConfig,
     info: &CurrentWifiInfo,
@@ -266,21 +250,56 @@ pub(crate) fn profile_to_activate<'a>(
         return None;
     }
     // Config order breaks ties between enabled rules for the same SSID.
-    let rule = config.automation.wifi_rules.iter().find(|rule| {
-        rule.enabled
-            && rule.ssid.trim() == ssid
-            && config
-                .profiles
-                .iter()
-                .any(|profile| profile.id == rule.profile_id)
-    })?;
+    let rule = enabled_rules(config).find(|rule| rule.ssid.trim() == ssid)?;
     (rule.profile_id != config.active_profile_id).then_some(rule.profile_id.as_str())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::WifiProfileRule;
+
+    #[test]
+    fn monitors_only_when_automation_has_a_usable_rule() {
+        let mut config = AppConfig::default();
+        config.automation.enabled = true;
+        assert!(!should_monitor(&config));
+
+        let valid = WifiProfileRule {
+            id: "office".into(),
+            ssid: " Office ".into(),
+            profile_id: config.active_profile_id.clone(),
+            enabled: true,
+        };
+        config.automation.wifi_rules = vec![valid.clone()];
+        config.automation.enabled = false;
+        assert!(!should_monitor(&config));
+        config.automation.enabled = true;
+
+        for unusable in [
+            WifiProfileRule {
+                enabled: false,
+                ..valid.clone()
+            },
+            WifiProfileRule {
+                ssid: String::new(),
+                ..valid.clone()
+            },
+            WifiProfileRule {
+                ssid: " \t".into(),
+                ..valid.clone()
+            },
+            WifiProfileRule {
+                profile_id: "missing".into(),
+                ..valid.clone()
+            },
+        ] {
+            config.automation.wifi_rules[0] = unusable;
+            assert!(!should_monitor(&config));
+        }
+
+        config.automation.wifi_rules.push(valid);
+        assert!(should_monitor(&config));
+    }
 
     #[test]
     fn switches_only_for_an_enabled_matching_rule_and_an_existing_profile() {

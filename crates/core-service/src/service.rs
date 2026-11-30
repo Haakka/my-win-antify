@@ -10,7 +10,7 @@ use shared::{
     LogCategory, LogLevel, PongInfo, RpcRequest, RpcResult, RulesImportPreview, ServiceStatus,
     IPC_PROTOCOL_VERSION,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::{
     config::{self, Policy},
@@ -30,6 +30,7 @@ pub(crate) struct Service {
     policy: CurrentPolicy,
     lifecycle: Mutex<Lifecycle>,
     current_wifi: RwLock<CurrentWifiInfo>,
+    wifi_wakeup: Notify,
     dismissed_conflicts: Mutex<HashSet<String>>,
     pub telemetry: Arc<Telemetry>,
 }
@@ -61,16 +62,9 @@ impl Service {
         };
         let policy = Policy::new(config).await;
         let history_path = path.clone();
-        let (history, current_wifi) = tokio::task::spawn_blocking(move || {
-            (
-                TrafficHistory::load(&history_path),
-                wifi::Session::open(false)
-                    .and_then(|session| session.current())
-                    .unwrap_or_else(wifi::unavailable),
-            )
-        })
-        .await
-        .map_err(internal)?;
+        let history = tokio::task::spawn_blocking(move || TrafficHistory::load(&history_path))
+            .await
+            .map_err(internal)?;
         let telemetry = Telemetry::new(Some(history));
         telemetry.update_config(&policy.config);
         let _ = telemetry
@@ -85,7 +79,8 @@ impl Service {
                 invalid_rule_ids,
                 ..Lifecycle::default()
             }),
-            current_wifi: RwLock::new(current_wifi),
+            current_wifi: RwLock::new(wifi::unavailable()),
+            wifi_wakeup: Notify::new(),
             dismissed_conflicts: Mutex::new(HashSet::new()),
             telemetry,
         }))
@@ -164,6 +159,9 @@ impl Service {
         self.apply_policy(&mut state, policy, invalid_rule_ids);
         self.log_config_changes(previous, config);
         self.config_changed(&state, config);
+        if wifi_automation_changed(previous, config) {
+            self.wifi_wakeup.notify_one();
+        }
         Ok(())
     }
 
@@ -199,6 +197,7 @@ impl Service {
             None,
         );
         self.config_changed(&state, &config);
+        self.wifi_wakeup.notify_one();
         Ok(config)
     }
 
@@ -380,8 +379,9 @@ impl Service {
 
     pub async fn monitor_network(&self) {
         let monitor = power_net::Monitor::new();
-        let mut waiting_for_ipv4 = false;
+        let mut online = None;
         loop {
+            let waiting_for_ipv4 = online == Some(false);
             let notified = if waiting_for_ipv4 || !monitor.has_network_notifications() {
                 // A link can become ready before its IPv4 address is assigned.
                 tokio::select! {
@@ -395,19 +395,19 @@ impl Service {
             if notified {
                 monitor.debounce().await;
             }
-            let was_offline = waiting_for_ipv4;
-            waiting_for_ipv4 = !tokio::task::spawn_blocking(network_interfaces::list)
+            let is_online = tokio::task::spawn_blocking(network_interfaces::list)
                 .await
                 .is_ok_and(|interfaces| {
                     interfaces
                         .is_ok_and(|interfaces| interfaces.iter().any(|interface| interface.is_up))
                 });
-            if waiting_for_ipv4 {
-                continue;
+            if notified || online.is_some_and(|previous| previous != is_online) {
+                self.wifi_wakeup.notify_one();
             }
+            online = Some(is_online);
             // When native NIC registration fails, refresh on the transition to
             // online or a native resume event, rather than on every fallback poll.
-            if was_offline || notified {
+            if is_online && (waiting_for_ipv4 || notified) {
                 self.refresh_network_policy().await;
             }
         }
@@ -431,51 +431,45 @@ impl Service {
     }
 
     pub async fn monitor_wifi(&self) {
-        let mut session = None;
-        let mut last_automation = None;
-        let mut poll = tokio::time::interval(Duration::from_secs(10));
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        if wifi::should_monitor(&self.policy().config) {
+            self.refresh_wifi_automation().await;
+        }
         loop {
-            tokio::select! {
-                _ = poll.tick() => {}
-                () = wifi::notification() => {}
-            }
-            let result = tokio::task::spawn_blocking(move || {
-                let handle = session.or_else(|| wifi::Session::open(true));
-                let current = handle.as_ref().and_then(wifi::Session::current);
-                // Reopen next poll if the WLAN service restarted or became unavailable.
-                if let Some(info) = current {
-                    (handle, info)
-                } else {
-                    (None, wifi::unavailable())
-                }
-            })
-            .await;
-            let (handle, info) = result.unwrap_or_else(|_| (None, wifi::unavailable()));
-            session = handle;
-            let changed = {
-                let mut current = self.current_wifi.write().unwrap();
-                let changed = *current != info;
-                if changed {
-                    *current = info.clone();
-                    let _ = self
-                        .telemetry
-                        .events
-                        .send(IpcEvent::WifiChanged(info.clone()));
-                }
-                changed
-            };
-            let _guard = self.config_write.lock().await;
-            let previous = self.policy();
-            let automation = &previous.config.automation;
-            if !changed && last_automation.as_ref() == Some(automation) {
-                continue;
-            }
-            last_automation = Some(automation.clone());
-            if let Err(error) = self.apply_wifi_rule(&previous.config, &info).await {
-                tracing::warn!(%error, "Wi-Fi profile switch failed");
-                last_automation = None;
-            }
+            self.wifi_wakeup.notified().await;
+            self.refresh_wifi_automation().await;
+        }
+    }
+
+    async fn refresh_wifi_automation(&self) {
+        // Keep eligibility, the query and rule application on the same config.
+        let _guard = self.config_write.lock().await;
+        let previous = self.policy();
+        if !wifi::should_monitor(&previous.config) {
+            return;
+        }
+        let info = self.refresh_current_wifi().await;
+        if let Err(error) = self.apply_wifi_rule(&previous.config, &info).await {
+            tracing::warn!(%error, "Wi-Fi profile switch failed");
+        }
+    }
+
+    // Callers hold config_write to serialize queries and cache updates.
+    async fn refresh_current_wifi(&self) -> CurrentWifiInfo {
+        let info = tokio::task::spawn_blocking(wifi::query_current)
+            .await
+            .unwrap_or_else(|_| wifi::unavailable());
+        self.update_current_wifi(&info);
+        info
+    }
+
+    fn update_current_wifi(&self, info: &CurrentWifiInfo) {
+        let mut current = self.current_wifi.write().unwrap();
+        if *current != *info {
+            *current = info.clone();
+            let _ = self
+                .telemetry
+                .events
+                .send(IpcEvent::WifiChanged(info.clone()));
         }
     }
 
@@ -653,9 +647,10 @@ impl Service {
                     .map_err(internal)??;
                 Ok(RpcResult::Ack)
             }
-            RpcRequest::GetCurrentWifi => Ok(RpcResult::CurrentWifi(
-                self.current_wifi.read().unwrap().clone(),
-            )),
+            RpcRequest::GetCurrentWifi => {
+                let _guard = self.config_write.lock().await;
+                Ok(RpcResult::CurrentWifi(self.refresh_current_wifi().await))
+            }
             RpcRequest::GetCoexistenceConflicts => {
                 let dismissed = self.dismissed_conflicts.lock().await.clone();
                 let conflicts =
@@ -740,6 +735,11 @@ impl Service {
             }
         }
     }
+}
+
+fn wifi_automation_changed(previous: &AppConfig, current: &AppConfig) -> bool {
+    previous.automation != current.automation
+        || (current.automation.enabled && previous.profiles != current.profiles)
 }
 
 fn ensure_config_available(state: &Lifecycle) -> Result<(), IpcError> {
@@ -927,6 +927,43 @@ mod tests {
         cleanup(&service.path);
     }
 
+    #[test]
+    fn wifi_wakeup_tracks_automation_and_profiles_only_when_enabled() {
+        let previous = AppConfig::default();
+        let mut changed = previous.clone();
+        changed.profiles[0].name = "Updated profile".into();
+        assert!(!wifi_automation_changed(&previous, &changed));
+
+        changed.automation.enabled = true;
+        assert!(wifi_automation_changed(&previous, &changed));
+        assert!(wifi_automation_changed(&changed, &previous));
+
+        let mut with_rule = changed.clone();
+        with_rule
+            .automation
+            .wifi_rules
+            .push(shared::WifiProfileRule {
+                id: "office-rule".into(),
+                ssid: "Office".into(),
+                profile_id: "work".into(),
+                enabled: true,
+            });
+        assert!(wifi_automation_changed(&changed, &with_rule));
+        assert!(!wifi::should_monitor(&with_rule));
+
+        let mut with_profile = with_rule.clone();
+        let mut work = with_profile.profiles[0].clone();
+        work.id = "work".into();
+        with_profile.profiles.push(work);
+        assert!(wifi_automation_changed(&with_rule, &with_profile));
+        assert!(wifi_automation_changed(&with_profile, &with_rule));
+        assert!(wifi::should_monitor(&with_profile));
+
+        let mut active_only = with_profile.clone();
+        active_only.active_profile_id = "work".into();
+        assert!(!wifi_automation_changed(&with_profile, &active_only));
+    }
+
     #[tokio::test]
     async fn wifi_rule_commits_active_profile_and_emits_app_log() {
         let service = new_service("wifi-rule").await;
@@ -942,6 +979,9 @@ mod tests {
             enabled: true,
         });
         save(&service, config.clone()).await;
+        tokio::time::timeout(Duration::ZERO, service.wifi_wakeup.notified())
+            .await
+            .expect("Enabling automation should wake the Wi-Fi monitor");
         let info = CurrentWifiInfo {
             connected: true,
             supported: true,
@@ -950,6 +990,12 @@ mod tests {
         };
         let _guard = service.config_write.lock().await;
         service.apply_wifi_rule(&config, &info).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::ZERO, service.wifi_wakeup.notified())
+                .await
+                .is_err(),
+            "Switching the active profile must not wake the Wi-Fi monitor"
+        );
         assert_eq!(status(&service).await.active_profile_id, "work");
         assert_eq!(
             config::load_with_diagnostics(&service.path)
@@ -1007,6 +1053,9 @@ mod tests {
                 .unwrap(),
             RpcResult::Config(config.clone())
         );
+        tokio::time::timeout(Duration::ZERO, service.wifi_wakeup.notified())
+            .await
+            .expect("Restoring the backup should wake the Wi-Fi monitor");
         let new_status = status(&service).await;
         assert!(new_status.config_error.is_none());
         assert_eq!(config::load_with_diagnostics(&path).unwrap().0, config);

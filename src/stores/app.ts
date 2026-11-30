@@ -286,17 +286,11 @@ export const useAppStore = defineStore("app", () => {
       if (!mockMode.value && currentPipe !== "connected") {
         return;
       }
-      const [st, cfg, conns, logs, wifi, conflicts] = await Promise.all([
+      const [st, cfg, conns, logs, conflicts] = await Promise.all([
         client.getStatus(),
         client.getConfig(),
         client.getConnections(true, 150),
         client.getActivityLogs(120),
-        client.getCurrentWifi().catch(() => ({
-          supported: false,
-          connected: false,
-          ssid: null,
-          interfaceName: null,
-        })),
         client.getCoexistenceConflicts().catch(() => []),
       ]);
       status.value = st;
@@ -304,9 +298,24 @@ export const useAppStore = defineStore("app", () => {
       syncDiscoverTimer(cfg.settings.discoverUnmatched);
       connections.value = conns;
       activityLogs.value = logs;
-      currentWifi.value = wifi;
       coexistenceConflicts.value = conflicts.filter((c) => !c.dismissed);
       errorMessage.value = null;
+
+      const hasActiveWifiAutomation =
+        cfg.automation.enabled &&
+        cfg.automation.wifiRules.some(
+          (r) => r.enabled && r.ssid.trim().length > 0,
+        );
+      if (hasActiveWifiAutomation || activeRoute.value === "automation") {
+        void refreshCurrentWifi();
+      } else {
+        currentWifi.value = {
+          supported: false,
+          connected: false,
+          ssid: null,
+          interfaceName: null,
+        };
+      }
     } catch (err) {
       errorMessage.value = extractErrorMessage(err);
     }
