@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use shared::{
     ActivityLogEntry, AppConfig, CoexistenceConflict, ConfigBackupExport, ConnectionSnapshot,
     CurrentWifiInfo, DiagnosticBundleSummary, IpcError, IpcErrorCode, NetworkInterfaceInfo,
@@ -7,7 +9,7 @@ use shared::{
 use tauri::State;
 
 use crate::{
-    autostart,
+    app_icons, autostart,
     pipe_client::{unexpected, PipeClient},
 };
 
@@ -70,6 +72,16 @@ command!(
     Connections => Vec<ConnectionSnapshot>
 );
 command!(core_list_running_processes, RpcRequest::ListRunningProcesses, Processes => Vec<RunningProcessInfo>);
+
+#[tauri::command]
+pub(crate) async fn core_get_app_icons(
+    targets: Vec<String>,
+) -> Result<HashMap<String, Option<String>>, IpcError> {
+    tokio::task::spawn_blocking(move || app_icons::get_app_icons(targets))
+        .await
+        .map_err(|error| unexpected(&format!("Application icon lookup failed: {error}")))
+}
+
 command!(core_test_proxy(proxy_id: String), RpcRequest::TestProxy { proxy_id }, ProxyTest => ProxyTestResult);
 command!(core_get_activity_logs(limit: Option<u32>), RpcRequest::GetActivityLogs { limit }, ActivityLogs => Vec<ActivityLogEntry>);
 

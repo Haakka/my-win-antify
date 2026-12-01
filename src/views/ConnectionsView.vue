@@ -14,6 +14,7 @@ import { useAppStore } from "@/stores/app";
 import { useI18n } from "@/i18n";
 import type { ConnectionSnapshot, ConnectionState } from "@/types";
 import { formatBytes, formatTimeHms } from "@/utils/format";
+import AppIcon from "@/components/AppIcon.vue";
 import HelpTooltip from "@/components/HelpTooltip.vue";
 import ModalDialog from "@/components/ModalDialog.vue";
 import SelectMenu, { type SelectOption } from "@/components/SelectMenu.vue";
@@ -264,11 +265,11 @@ function createRuleFromConnection(conn: ConnectionSnapshot) {
               {{ conn.protocol }}
             </span>
 
-            <div
-              class="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-slate-800 text-[10px] font-bold text-white"
-            >
-              {{ (conn.appName || conn.processName).slice(0, 1).toUpperCase() }}
-            </div>
+            <AppIcon
+              :target="conn.executablePath || conn.processName"
+              :name="conn.appName || conn.processName"
+              size="sm"
+            />
 
             <span class="shrink-0 font-medium text-gray-900">
               {{ conn.appName || conn.processName }}

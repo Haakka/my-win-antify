@@ -16,6 +16,7 @@ import { useAppStore } from "@/stores/app";
 import { useI18n } from "@/i18n";
 import type { Rule, RuleAction, RuleMatcher, RunningProcessInfo } from "@/types";
 import { randomId } from "@/utils/format";
+import AppIcon from "./AppIcon.vue";
 import HelpTooltip from "./HelpTooltip.vue";
 import ModalDialog from "./ModalDialog.vue";
 import SelectMenu, { type SelectOption } from "./SelectMenu.vue";
@@ -572,25 +573,32 @@ function submit() {
           class="flex w-full items-center justify-between rounded-xl border border-gray-100 bg-gray-50/70 px-3.5 py-2.5 text-left transition hover:border-[#0A7AFF]/40 hover:bg-blue-50/40"
           @click="selectProcess(proc)"
         >
-          <div class="min-w-0 pr-3">
-            <div class="flex items-center gap-2">
-              <span class="font-medium text-gray-900">
-                {{ proc.appName || proc.name }}
-              </span>
-              <span
-                class="rounded bg-gray-200/70 px-1.5 py-0.5 font-mono text-[11px] text-gray-600"
-              >
-                PID {{ proc.pid }}
-              </span>
-              <span
-                v-if="proc.hasActiveConnections"
-                class="rounded-full bg-emerald-100 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700"
-              >
-                {{ t("ruleModal.pickerActive") }}
-              </span>
-            </div>
-            <div class="mt-0.5 truncate font-mono text-[11.5px] text-gray-500">
-              {{ proc.executablePath }}
+          <div class="flex min-w-0 items-center gap-2.5 pr-3">
+            <AppIcon
+              :target="proc.executablePath || proc.name"
+              :name="proc.appName || proc.name"
+              size="md"
+            />
+            <div class="min-w-0">
+              <div class="flex items-center gap-2">
+                <span class="font-medium text-gray-900">
+                  {{ proc.appName || proc.name }}
+                </span>
+                <span
+                  class="rounded bg-gray-200/70 px-1.5 py-0.5 font-mono text-[11px] text-gray-600"
+                >
+                  PID {{ proc.pid }}
+                </span>
+                <span
+                  v-if="proc.hasActiveConnections"
+                  class="rounded-full bg-emerald-100 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700"
+                >
+                  {{ t("ruleModal.pickerActive") }}
+                </span>
+              </div>
+              <div class="mt-0.5 truncate font-mono text-[11.5px] text-gray-500">
+                {{ proc.executablePath }}
+              </div>
             </div>
           </div>
           <span class="shrink-0 text-[12px] font-medium text-[#0A7AFF]">

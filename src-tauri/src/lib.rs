@@ -1,3 +1,4 @@
+mod app_icons;
 #[path = "../../crates/core-service/src/atomic_file.rs"]
 mod atomic_file;
 mod autostart;
@@ -66,6 +67,7 @@ pub fn run() {
             commands::core_get_connections,
             commands::core_clear_connections,
             commands::core_list_running_processes,
+            commands::core_get_app_icons,
             commands::core_list_network_interfaces,
             commands::core_test_proxy,
             commands::core_get_activity_logs,

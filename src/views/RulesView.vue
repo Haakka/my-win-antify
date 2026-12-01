@@ -18,6 +18,7 @@ import { useAppStore } from "@/stores/app";
 import { useI18n } from "@/i18n";
 import type { Rule, RulesImportPreview } from "@/types";
 import { formatRelativeTime } from "@/utils/format";
+import AppIcon from "@/components/AppIcon.vue";
 import HelpTooltip from "@/components/HelpTooltip.vue";
 import ModalDialog from "@/components/ModalDialog.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
@@ -347,11 +348,12 @@ async function confirmImportRules() {
         </div>
 
         <div class="flex min-w-0 items-center gap-2.5">
-          <div
-            class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-[12px] font-bold text-white"
-          >
-            {{ rule.name.slice(0, 1).toUpperCase() }}
-          </div>
+          <AppIcon
+            :target="matcherTarget(rule)"
+            :name="rule.name"
+            :kind="rule.matcher.kind"
+            size="md"
+          />
           <div class="min-w-0">
             <div class="flex items-center gap-1.5 truncate font-semibold text-gray-900">
               <span class="truncate">{{ rule.name }}</span>

@@ -70,6 +70,7 @@ export interface CoreClient {
   getCoexistenceConflicts(): Promise<CoexistenceConflict[]>;
   dismissCoexistenceConflict(conflictId: string): Promise<void>;
   collectDiagnosticBundle(outputPath: string | null): Promise<DiagnosticBundleSummary>;
+  getAppIcons(targets: string[]): Promise<Record<string, string | null>>;
 }
 
 export function isTauriRuntime(): boolean {
@@ -219,6 +220,9 @@ export class TauriCoreClient implements CoreClient {
   }
   collectDiagnosticBundle(outputPath: string | null) {
     return tauriInvoke("core_collect_diagnostic_bundle", { outputPath });
+  }
+  getAppIcons(targets: string[]) {
+    return tauriInvoke("core_get_app_icons", { targets });
   }
 }
 

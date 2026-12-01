@@ -794,6 +794,14 @@ export class MockCoreClient implements CoreClient {
     };
   }
 
+  async getAppIcons(targets: string[]): Promise<Record<string, string | null>> {
+    const result: Record<string, string | null> = {};
+    for (const target of targets) {
+      result[target] = null;
+    }
+    return result;
+  }
+
   private emitLog(
     level: ActivityLogEntry["level"],
     category: ActivityLogEntry["category"],

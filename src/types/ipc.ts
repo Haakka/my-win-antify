@@ -468,4 +468,8 @@ export interface TauriCommandMap {
     args: { outputPath: string | null };
     returns: DiagnosticBundleSummary;
   };
+  core_get_app_icons: {
+    args: { targets: string[] };
+    returns: Record<string, string | null>;
+  };
 }
