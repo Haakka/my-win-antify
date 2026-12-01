@@ -34,7 +34,7 @@ Again: **MyWinAntify is far from complete** and exists **for learning and person
 > On first launch, the app automatically initializes an empty default configuration at `%ProgramData%\MyWinAntify\config.json` on your own machine.
 
 ### Quick Start
-1. Download `MyWinAntify-v0.5.1-win-x64.zip` from the [Releases](../../releases) page.
+1. Download `MyWinAntify-v0.5.2-win-x64.zip` from the [Releases](../../releases) page.
 2. **Extract the entire folder** to a local directory (do not run directly from inside the ZIP preview).
 3. Double-click `MyWinAntify.exe`.
    - On launch, Windows will show a **UAC elevation prompt** so the desktop UI can silently start the background traffic engine (`core-service.exe`) and load the signed `WinDivert64.sys` driver (no console window).
@@ -50,7 +50,7 @@ Again: **MyWinAntify is far from complete** and exists **for learning and person
 
 ---
 
-## Current Features (v0.5.1)
+## Current Features (v0.5.2)
 
 - **No Virtual NIC (Non-TUN)**: Uses official signed **WinDivert 2.2.2-A** (`FLOW` + `NETWORK` reflection) rather than Wintun/TAP adapters, coexisting cleanly with Clash, FlClash, v2rayN, or VPN tools. Intercepts IPv4 TCP + UDP (`SOCKS5 UDP ASSOCIATE` with automatic DNS-over-TCP fallback when upstream lacks UDP relay) and applies fast TCP RST fallback on IPv6.
 - **Multiple Upstream Protocols**: Supports `SOCKS5`, `HTTP CONNECT`, `HTTPS CONNECT` (with TLS certificate verification and explicit `skipTlsVerify` opt-out), and `Direct Interface` (binding outbound connections directly to a selected local NIC).
@@ -92,7 +92,7 @@ npm run build
 # 3. Run Rust workspace tests
 cargo test --workspace
 
-# 4. Build portable Windows x64 ZIP (outputs to release/MyWinAntify-v0.5.1-win-x64.zip)
+# 4. Build portable Windows x64 ZIP (outputs to release/MyWinAntify-v0.5.2-win-x64.zip)
 npm run package
 ```
 

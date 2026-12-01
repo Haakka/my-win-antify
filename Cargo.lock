@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "core-service"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "base64 0.22.1",
  "rustls",
@@ -2011,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "my-win-antify"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "embed-resource",
  "serde",
@@ -3180,7 +3180,7 @@ dependencies = [
 
 [[package]]
 name = "shared"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "serde",
  "serde_json",
