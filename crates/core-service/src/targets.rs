@@ -132,7 +132,7 @@ impl HostPatterns {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct BypassHosts(HostPatterns);
 
 impl BypassHosts {

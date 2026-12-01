@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { Plus, Radio, RefreshCw, Trash2, Wifi } from "lucide-vue-next";
 import { useAppStore } from "@/stores/app";
 import { useI18n } from "@/i18n";
@@ -22,6 +22,19 @@ const profileOptions = computed<SelectOption[]>(() =>
   })),
 );
 
+watch(
+  () => store.config.profiles,
+  (profiles) => {
+    if (
+      profiles.length > 0 &&
+      !profiles.some((p) => p.id === newProfileId.value)
+    ) {
+      newProfileId.value = profiles[0].id;
+    }
+  },
+  { immediate: true },
+);
+
 onMounted(() => {
   if (!newProfileId.value) {
     newProfileId.value = store.config.profiles[0]?.id ?? "default";
@@ -36,10 +49,10 @@ function profileName(profileId: string): string {
 }
 
 async function toggleAutomation(enabled: boolean) {
-  await store.updateAutomation({
-    ...store.config.automation,
+  await store.updateAutomation((current) => ({
+    ...current,
     enabled,
-  });
+  }));
 }
 
 function useCurrentSsid() {
@@ -61,45 +74,42 @@ async function addWifiRule() {
     return;
   }
   formError.value = null;
-  const nextRules: WifiProfileRule[] = [
-    ...store.config.automation.wifiRules,
-    {
-      id: randomId("wifi"),
-      ssid,
-      profileId,
-      enabled: true,
-    },
-  ];
-  await store.updateAutomation({
-    ...store.config.automation,
-    wifiRules: nextRules,
-  });
+  const newRule: WifiProfileRule = {
+    id: randomId("wifi"),
+    ssid,
+    profileId,
+    enabled: true,
+  };
+  await store.updateAutomation((current) => ({
+    ...current,
+    wifiRules: [...current.wifiRules, newRule],
+  }));
   newSsid.value = "";
 }
 
 async function toggleWifiRule(ruleId: string, enabled: boolean) {
-  await store.updateAutomation({
-    ...store.config.automation,
-    wifiRules: store.config.automation.wifiRules.map((r) =>
+  await store.updateAutomation((current) => ({
+    ...current,
+    wifiRules: current.wifiRules.map((r) =>
       r.id === ruleId ? { ...r, enabled } : r,
     ),
-  });
+  }));
 }
 
 async function updateRuleProfile(ruleId: string, profileId: string) {
-  await store.updateAutomation({
-    ...store.config.automation,
-    wifiRules: store.config.automation.wifiRules.map((r) =>
+  await store.updateAutomation((current) => ({
+    ...current,
+    wifiRules: current.wifiRules.map((r) =>
       r.id === ruleId ? { ...r, profileId } : r,
     ),
-  });
+  }));
 }
 
 async function deleteWifiRule(ruleId: string) {
-  await store.updateAutomation({
-    ...store.config.automation,
-    wifiRules: store.config.automation.wifiRules.filter((r) => r.id !== ruleId),
-  });
+  await store.updateAutomation((current) => ({
+    ...current,
+    wifiRules: current.wifiRules.filter((r) => r.id !== ruleId),
+  }));
 }
 </script>
 

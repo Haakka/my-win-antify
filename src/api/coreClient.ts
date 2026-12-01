@@ -226,7 +226,16 @@ export class TauriCoreClient implements CoreClient {
   }
 }
 
+let coreClientOverride: CoreClient | null = null;
+
+export function setCoreClientOverride(client: CoreClient | null): void {
+  coreClientOverride = client;
+}
+
 export function createCoreClient(useMock: boolean): CoreClient {
+  if (coreClientOverride) {
+    return coreClientOverride;
+  }
   if (useMock || !isTauriRuntime()) {
     return new MockCoreClient();
   }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, watch } from "vue";
 import { useAppStore } from "@/stores/app";
+import { invalidateMissingAppIcons } from "@/composables/useAppIcons";
 import { useTheme } from "@/composables/useTheme";
 import { normalizeLocale } from "@/i18n";
 import type { Profile, ProxyConfig, Rule } from "@/types";
@@ -41,7 +42,18 @@ watch(
   { immediate: true },
 );
 
+watch(
+  () => store.activeRoute,
+  () => {
+    invalidateMissingAppIcons();
+  },
+  { flush: "sync" },
+);
+
 function handleVisibilityChange() {
+  if (!document.hidden) {
+    invalidateMissingAppIcons();
+  }
   store.setDocumentHidden(document.hidden);
 }
 

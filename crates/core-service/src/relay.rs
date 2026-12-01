@@ -21,7 +21,7 @@ use tokio::{
 
 use crate::{
     packet::FlowKey,
-    process::Decision,
+    process::{proxy_allows_lan, Decision},
     sniffer,
     targets::BypassHosts,
     telemetry::Telemetry,
@@ -62,6 +62,9 @@ pub(crate) struct Mapping {
     pub id: u64,
     pub decision: Decision,
     pub bypass_hosts: Option<Arc<BypassHosts>>,
+    /// Global bypassLan setting captured when the flow was routed. The relay applies it
+    /// only after a deferred destination filter resolved to a proxy decision.
+    pub lan_bypass: bool,
     pub interface: [u32; 2],
 }
 
@@ -69,6 +72,8 @@ struct NatEntry {
     mapping: Mapping,
     expires: Option<Instant>,
     claimed: Option<oneshot::Sender<()>>,
+    /// Domain sniffed from the connection payload, kept for policy re-evaluation.
+    domain: Option<String>,
 }
 
 #[derive(Default)]
@@ -80,6 +85,7 @@ impl NatTable {
             mapping,
             expires: Some(Instant::now() + ACCEPT_TIMEOUT),
             claimed: None,
+            domain: None,
         };
         match self.0.lock().unwrap().entry(key) {
             Entry::Occupied(mut slot)
@@ -140,6 +146,46 @@ impl NatTable {
         }
     }
 
+    /// Remove one mapping by key. Dropping a claimed entry retires its relay task.
+    pub fn remove(&self, key: NatKey) -> Option<u64> {
+        self.0
+            .lock()
+            .unwrap()
+            .remove(&key)
+            .map(|entry| entry.mapping.id)
+    }
+
+    /// Drop every mapping rejected by `keep` and return their connection ids.
+    pub fn remove_unless(&self, mut keep: impl FnMut(&Mapping) -> bool) -> Vec<u64> {
+        let keys: Vec<NatKey> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, entry)| !keep(&entry.mapping))
+            .map(|(&key, _)| key)
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| self.remove(key))
+            .collect()
+    }
+
+    /// Record the domain sniffed by the relay so policy updates can re-evaluate the
+    /// connection's final route without re-reading the socket.
+    pub fn set_domain(&self, key: NatKey, domain: &str) {
+        if let Some(entry) = self.0.lock().unwrap().get_mut(&key) {
+            entry.domain = Some(domain.to_owned());
+        }
+    }
+
+    pub fn domain(&self, key: NatKey) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&key)
+            .and_then(|entry| entry.domain.clone())
+    }
+
     pub fn clear(&self) -> Vec<u64> {
         self.0
             .lock()
@@ -188,7 +234,7 @@ pub(crate) async fn run(
                     tokio::select! {
                         biased;
                         _ = retired => telemetry.finish(mapping.id, None),
-                        () = transfer(client, &mapping, &telemetry, &mut cancel) => {
+                        () = transfer(client, &mapping, &nat, &telemetry, &mut cancel) => {
                             nat.close(key, mapping.id);
                         }
                     }
@@ -210,6 +256,7 @@ async fn wait_for_shutdown(cancel: &mut watch::Receiver<bool>) {
 async fn transfer(
     client: TcpStream,
     mapping: &Mapping,
+    nat: &NatTable,
     telemetry: &Telemetry,
     cancel: &mut watch::Receiver<bool>,
 ) {
@@ -232,37 +279,14 @@ async fn transfer(
     };
     if let Some(domain) = &domain {
         telemetry.domain(id, domain.clone());
+        nat.set_domain(NatKey::from_flow(mapping.flow), domain);
     }
-    let mut action = mapping.decision.action;
-    let remote_ip = *mapping.flow.remote.ip();
-    if action == RuleAction::Proxy
-        && mapping
-            .bypass_hosts
-            .as_ref()
-            .is_some_and(|hosts| hosts.matches(remote_ip, domain.as_deref()))
-    {
-        action = RuleAction::Direct;
-        let rule_matched = mapping
-            .decision
-            .pending_hosts
-            .as_ref()
-            .is_none_or(|hosts| hosts.matches(remote_ip, domain.as_deref()));
-        telemetry.resolve_route(id, action, rule_matched);
-        telemetry.route_detail(id, Some("Bypassed via bypassHosts"), None);
-    } else if let Some(hosts) = &mapping.decision.pending_hosts {
-        let matched = hosts.matches(remote_ip, domain.as_deref());
-        if !matched {
-            action = RuleAction::Direct;
-        }
-        telemetry.resolve_route(id, action, matched);
-        let reason = if matched {
-            mapping.decision.match_reason()
-        } else {
-            "Destination did not match rule".into()
-        };
-        telemetry.route_detail(id, Some(&reason), None);
+    let deferred = mapping.decision.pending_hosts.is_some() || mapping.decision.pending.is_some();
+    let (decision, reason) = resolve_mapping_decision(mapping, domain.as_deref());
+    if deferred || reason.is_some() {
+        telemetry.resolve_decision(id, &decision, reason);
     }
-    if action == RuleAction::Block {
+    if decision.action == RuleAction::Block {
         telemetry.route_detail(id, None, Some("blocked"));
         telemetry.finish(id, Some("Blocked by routing policy".into()));
         return;
@@ -281,8 +305,8 @@ async fn transfer(
     let generation = telemetry.health_generation();
     let (stream, used_proxy) = match connect_upstream(
         mapping,
+        &decision,
         telemetry,
-        action,
         domain.as_deref(),
         generation,
         cancel,
@@ -295,10 +319,8 @@ async fn transfer(
             return;
         }
         Err(error) => {
-            let title = match action {
-                RuleAction::Proxy if mapping.decision.network_lock => {
-                    "Locked proxy connection failed"
-                }
+            let title = match decision.action {
+                RuleAction::Proxy if decision.network_lock => "Locked proxy connection failed",
                 RuleAction::Proxy => "Proxy connection failed",
                 _ => "Direct relay connection failed",
             };
@@ -308,13 +330,13 @@ async fn transfer(
     };
 
     telemetry.activate(id);
-    let proxy = mapping.decision.proxy.as_ref().filter(|_| used_proxy);
-    let progress = TransferProgress::default();
+    let proxy = decision.proxy.as_ref().filter(|_| used_proxy);
+    let progress = Arc::new(TransferProgress::default());
     let mut client = Counted {
         stream: client,
         telemetry,
         id,
-        progress: &progress,
+        progress: Arc::clone(&progress),
         health: None,
         is_upstream: false,
     };
@@ -322,21 +344,26 @@ async fn transfer(
         stream,
         telemetry,
         id,
-        progress: &progress,
+        progress: Arc::clone(&progress),
         health: proxy.map(|proxy| (proxy, generation)),
         is_upstream: true,
     };
-    // A separate observer starts the deadline only once the first request byte
-    // reaches the upstream. Idle server-first sockets therefore have no deadline.
-    let copied = tokio::select! {
-        biased;
-        () = wait_for_shutdown(cancel) => {
-            telemetry.finish(id, None);
-            return;
-        }
-        copied = aio::copy_bidirectional(&mut client, &mut upstream) => copied,
-        () = progress.wait_for_response(), if proxy.is_some() => {
-            Ok((0, 0))
+    // The first-response probe is an independent observer: its deadline never
+    // interrupts copy_bidirectional, so a slow but healthy response is not killed.
+    let mut copy = std::pin::pin!(aio::copy_bidirectional(&mut client, &mut upstream));
+    let mut watch_response = std::pin::pin!(observe_first_response(
+        &progress, telemetry, proxy, generation
+    ));
+    let mut observing = proxy.is_some();
+    let copied = loop {
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(cancel) => {
+                telemetry.finish(id, None);
+                return;
+            }
+            copied = &mut copy => break copied,
+            () = &mut watch_response, if observing => observing = false,
         }
     };
     let mut blackhole = None;
@@ -356,9 +383,11 @@ async fn transfer(
                         "Proxy tunnel returned no response bytes before the deadline",
                     )
                 };
-                telemetry.record_proxy_result(proxy, generation, Err(&failure));
+                if !progress.health_observed.load(Ordering::Relaxed) {
+                    telemetry.record_proxy_result(proxy, generation, Err(&failure));
+                }
                 blackhole = Some(failure);
-            } else if copied.is_ok() {
+            } else if copied.is_ok() && !progress.health_observed.load(Ordering::Relaxed) {
                 telemetry.record_proxy_result(proxy, generation, Ok(()));
             }
         }
@@ -370,6 +399,77 @@ async fn transfer(
         }
         _ => telemetry.finish(id, None),
     }
+}
+
+/// Independent first-response health probe. When the first request byte reached the
+/// upstream but no response byte arrives within `RESPONSE_TIMEOUT`, the proxy health is
+/// penalized. The relay itself is never cancelled by this deadline.
+async fn observe_first_response(
+    progress: &TransferProgress,
+    telemetry: &Telemetry,
+    proxy: Option<&ProxyConfig>,
+    generation: u64,
+) {
+    let Some(proxy) = proxy else {
+        return;
+    };
+    while !progress.wrote.load(Ordering::Relaxed) {
+        progress.changed.notified().await;
+    }
+    let deadline = tokio::time::sleep(RESPONSE_TIMEOUT);
+    tokio::pin!(deadline);
+    loop {
+        if progress.responded.load(Ordering::Relaxed)
+            || progress.upstream_eof.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = &mut deadline => break,
+            () = progress.changed.notified() => {}
+        }
+    }
+    if progress.responded.load(Ordering::Relaxed)
+        || progress.upstream_eof.load(Ordering::Relaxed)
+        || progress.client_reset.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    progress.health_observed.store(true, Ordering::Relaxed);
+    telemetry.record_proxy_result(
+        proxy,
+        generation,
+        Err(&UpstreamError::timeout(
+            "Proxy tunnel returned no response bytes before the deadline",
+        )),
+    );
+}
+
+/// Finish a mapping's decision once the sniffed domain is known. bypassHosts and the
+/// LAN policy are applied only after the final rule is known, so a deferred rule that
+/// does not match cannot hide a later Block or proxy node.
+fn resolve_mapping_decision(
+    mapping: &Mapping,
+    domain: Option<&str>,
+) -> (Decision, Option<&'static str>) {
+    let remote_ip = *mapping.flow.remote.ip();
+    let mut decision = mapping.decision.resolve_domain(remote_ip, domain);
+    let mut reason = None;
+    if decision.action == RuleAction::Proxy {
+        if mapping
+            .bypass_hosts
+            .as_ref()
+            .is_some_and(|hosts| hosts.matches(remote_ip, domain))
+        {
+            decision.use_direct();
+            reason = Some("Bypassed via bypassHosts");
+        } else if mapping.lan_bypass && !proxy_allows_lan(&decision) {
+            decision.use_direct();
+            reason = Some("Private LAN fallback (allowLan=false)");
+        }
+    }
+    (decision, reason)
 }
 
 fn classify_relay_io(error: &io::Error) -> UpstreamError {
@@ -389,8 +489,8 @@ fn is_graceful_teardown(error: &io::Error) -> bool {
 
 async fn connect_upstream(
     mapping: &Mapping,
+    decision: &Decision,
     telemetry: &Telemetry,
-    action: RuleAction,
     domain: Option<&str>,
     generation: u64,
     cancel: &mut watch::Receiver<bool>,
@@ -398,28 +498,28 @@ async fn connect_upstream(
     tokio::select! {
         biased;
         () = wait_for_shutdown(cancel) => Err(io::Error::new(io::ErrorKind::Interrupted, "Relay shutting down").into()),
-        upstream = dial_upstream(mapping, telemetry, action, domain, generation) => upstream,
+        upstream = dial_upstream(mapping, decision, telemetry, domain, generation) => upstream,
     }
 }
 
 async fn dial_upstream(
     mapping: &Mapping,
+    decision: &Decision,
     telemetry: &Telemetry,
-    action: RuleAction,
     domain: Option<&str>,
     generation: u64,
 ) -> Result<(UpstreamStream, bool), UpstreamError> {
     let remote = mapping.flow.remote;
-    if action == RuleAction::Proxy {
-        let proxy =
-            mapping.decision.proxy.as_ref().ok_or_else(|| {
-                UpstreamError::protocol("No enabled upstream proxy is configured")
-            })?;
+    if decision.action == RuleAction::Proxy {
+        let proxy = decision
+            .proxy
+            .as_ref()
+            .ok_or_else(|| UpstreamError::protocol("No enabled upstream proxy is configured"))?;
         match upstream::connect(proxy, remote, domain).await {
             Ok(stream) => return Ok((stream, true)),
             Err(error) => {
                 telemetry.record_proxy_result(proxy, generation, Err(&error));
-                if mapping.decision.network_lock || !proxy.fallback_direct {
+                if decision.network_lock || !proxy.fallback_direct {
                     return Err(error);
                 }
                 telemetry.log(
@@ -428,11 +528,7 @@ async fn dial_upstream(
                     "Proxy connect failed; retrying directly",
                     Some(format!("{remote}: {error}")),
                 );
-                telemetry.resolve_route(
-                    mapping.id,
-                    RuleAction::Direct,
-                    mapping.decision.rule_id.is_some(),
-                );
+                telemetry.resolve_route(mapping.id, RuleAction::Direct, decision.rule_id.is_some());
                 telemetry.route_detail(
                     mapping.id,
                     Some("Fallback direct after proxy failure"),
@@ -454,31 +550,16 @@ struct TransferProgress {
     responded: AtomicBool,
     upstream_eof: AtomicBool,
     client_reset: AtomicBool,
+    health_observed: AtomicBool,
     changed: Notify,
 }
 
 impl TransferProgress {
-    async fn wait_for_response(&self) {
-        while !self.wrote.load(Ordering::Relaxed) {
-            self.changed.notified().await;
-        }
-        let _ = tokio::time::timeout(RESPONSE_TIMEOUT, async {
-            while !self.upstream_eof.load(Ordering::Relaxed)
-                && !self.responded.load(Ordering::Relaxed)
-            {
-                self.changed.notified().await;
-            }
-        })
-        .await;
-        if self.responded.load(Ordering::Relaxed) {
-            std::future::pending::<()>().await;
-        }
-    }
-
     fn mark(&self, flag: &AtomicBool) -> bool {
         let first = !flag.swap(true, Ordering::Relaxed);
         if first {
-            self.changed.notify_waiters();
+            // notify_one keeps a permit when the observer is not waiting yet.
+            self.changed.notify_one();
         }
         first
     }
@@ -488,7 +569,7 @@ struct Counted<'a, S> {
     stream: S,
     telemetry: &'a Telemetry,
     id: u64,
-    progress: &'a TransferProgress,
+    progress: Arc<TransferProgress>,
     health: Option<(&'a ProxyConfig, u64)>,
     is_upstream: bool,
 }
@@ -567,7 +648,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::{ConnectionState, ProxyAuth, ProxyConfig, ProxyProtocol};
+    use crate::process::{Process, Rules};
+    use shared::{
+        AppConfig, ConnectionState, ProxyAuth, ProxyConfig, ProxyProtocol, Rule, RuleMatcher,
+    };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         time::timeout,
@@ -640,9 +724,11 @@ mod tests {
             id,
             decision,
             bypass_hosts: None,
+            lan_bypass: false,
             interface: [0, 0],
         };
         let (_shutdown, mut cancel) = watch::channel(false);
+        let nat = NatTable::default();
 
         let proxy_side = async {
             let (mut socket, _) = proxy.accept().await.unwrap();
@@ -679,7 +765,7 @@ mod tests {
             tokio::join!(
                 proxy_side,
                 client_side,
-                transfer(accepted, &mapping, &telemetry, &mut cancel)
+                transfer(accepted, &mapping, &nat, &telemetry, &mut cancel)
             )
         })
         .await
@@ -732,9 +818,11 @@ mod tests {
                 id,
                 decision,
                 bypass_hosts: None,
+                lan_bypass: false,
                 interface: [0, 0],
             };
             let (_shutdown, mut cancel) = watch::channel(false);
+            let nat = NatTable::default();
             let (sent, seen) = oneshot::channel();
             let proxy_side = async {
                 let (mut stream, _) = proxy_listener.accept().await.unwrap();
@@ -771,7 +859,7 @@ mod tests {
                 tokio::join!(
                     proxy_side,
                     client_side,
-                    transfer(accepted, &mapping, &telemetry, &mut cancel)
+                    transfer(accepted, &mapping, &nat, &telemetry, &mut cancel)
                 )
             })
             .await
@@ -820,6 +908,7 @@ mod tests {
             id: 1,
             decision: Decision::direct(),
             bypass_hosts: None,
+            lan_bypass: false,
             interface: [0, 0],
         };
         assert!(!nat.remove_unclaimed(flow, 1));
@@ -853,6 +942,7 @@ mod tests {
             id: 1,
             decision: Decision::direct(),
             bypass_hosts: None,
+            lan_bypass: false,
             interface: [0, 0],
         };
         let replacement = Mapping {
@@ -890,6 +980,7 @@ mod tests {
                     id,
                     decision: Decision::direct(),
                     bypass_hosts: None,
+                    lan_bypass: false,
                     interface: [0, 0],
                 }
             ));
@@ -973,6 +1064,7 @@ mod tests {
                 id,
                 decision,
                 bypass_hosts: None,
+                lan_bypass: false,
                 interface: [0, 0],
             };
             let (_shutdown, mut cancel) = watch::channel(false);
@@ -992,8 +1084,8 @@ mod tests {
             };
             let connect = connect_upstream(
                 &mapping,
+                &mapping.decision,
                 &telemetry,
-                RuleAction::Proxy,
                 None,
                 0,
                 &mut cancel,
@@ -1054,6 +1146,7 @@ mod tests {
                 ..Decision::direct()
             },
             bypass_hosts: None,
+            lan_bypass: false,
             interface: [0, 0],
         };
         let telemetry = Telemetry::new(None);
@@ -1077,8 +1170,8 @@ mod tests {
         let connect = async {
             let result = connect_upstream(
                 &mapping,
+                &mapping.decision,
                 &telemetry,
-                RuleAction::Proxy,
                 None,
                 0,
                 &mut cancel,
@@ -1165,9 +1258,11 @@ mod tests {
                 } else {
                     None
                 },
+                lan_bypass: false,
                 interface: [0, 0],
             };
             let (_shutdown, mut cancel) = watch::channel(false);
+            let nat = NatTable::default();
             let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
             let response = b"HTTP/1.1 204 No Content\r\n\r\n";
             let server = async {
@@ -1189,7 +1284,7 @@ mod tests {
                 tokio::join!(
                     server,
                     client,
-                    transfer(accepted, &mapping, &telemetry, &mut cancel)
+                    transfer(accepted, &mapping, &nat, &telemetry, &mut cancel)
                 )
             })
             .await
@@ -1256,6 +1351,7 @@ mod tests {
                 id,
                 decision,
                 bypass_hosts: None,
+                lan_bypass: false,
                 interface: [0, 0]
             }
         ));
@@ -1321,5 +1417,669 @@ mod tests {
         );
         shutdown.send(true).unwrap();
         relay_task.await.unwrap().unwrap();
+    }
+
+    const OWNER: u32 = u32::MAX - 7;
+
+    fn owner() -> Process {
+        Process::unknown(OWNER)
+    }
+
+    fn proxy(id: &str, port: u16) -> ProxyConfig {
+        let mut proxy = crate::upstream::mock_proxy(ProxyProtocol::Socks5, port);
+        proxy.id = id.into();
+        proxy.name = format!("Proxy {id}");
+        proxy
+    }
+
+    fn rule(
+        id: &str,
+        priority: i32,
+        action: RuleAction,
+        proxy_id: Option<&str>,
+        hosts: &[&str],
+    ) -> Rule {
+        Rule {
+            id: id.into(),
+            profile_id: "default".into(),
+            name: format!("Rule {id}"),
+            enabled: true,
+            matcher: RuleMatcher::ProcessName {
+                name: owner().name,
+                include_children: false,
+            },
+            action,
+            proxy_id: proxy_id.map(str::to_owned),
+            network_lock: false,
+            priority,
+            target_hosts: hosts.iter().map(|host| (*host).into()).collect(),
+            target_ports: Vec::new(),
+        }
+    }
+
+    fn config(proxies: Vec<ProxyConfig>, rules: Vec<Rule>) -> AppConfig {
+        AppConfig {
+            proxies,
+            rules,
+            ..AppConfig::default()
+        }
+    }
+
+    async fn socks5_connect(socket: &mut TcpStream) {
+        let mut greeting = [0; 3];
+        socket.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting[..2], [5, 1]);
+        socket.write_all(&[5, 0]).await.unwrap();
+        let mut header = [0; 4];
+        socket.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header[..3], &[5, 1, 0]);
+        let rest = match header[3] {
+            1 => 6,
+            3 => {
+                let mut len = [0; 1];
+                socket.read_exact(&mut len).await.unwrap();
+                usize::from(len[0]) + 2
+            }
+            4 => 18,
+            other => panic!("unexpected SOCKS5 address type {other}"),
+        };
+        let mut target = vec![0; rest];
+        socket.read_exact(&mut target).await.unwrap();
+        socket
+            .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+    }
+
+    struct Harness {
+        relay: TcpListener,
+        telemetry: Arc<Telemetry>,
+        nat: NatTable,
+        client: TcpStream,
+        flow: FlowKey,
+        decision: Decision,
+    }
+
+    async fn harness(config: &AppConfig, remote: SocketAddrV4) -> Harness {
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(relay.local_addr().unwrap())
+            .await
+            .unwrap();
+        let flow = FlowKey {
+            local: client.local_addr().unwrap().to_string().parse().unwrap(),
+            remote,
+        };
+        let decision = Rules::compile(config).decide(std::slice::from_ref(&owner()), remote);
+        let telemetry = Telemetry::new(None);
+        Harness {
+            relay,
+            telemetry,
+            nat: NatTable::default(),
+            client,
+            flow,
+            decision,
+        }
+    }
+
+    impl Harness {
+        fn mapping(&self) -> (u64, Mapping) {
+            let id = self
+                .telemetry
+                .open(self.flow, &owner(), &self.decision, true, None);
+            (
+                id,
+                Mapping {
+                    flow: self.flow,
+                    id,
+                    decision: self.decision.clone(),
+                    bypass_hosts: None,
+                    lan_bypass: false,
+                    interface: [0, 0],
+                },
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_domain_rule_falls_through_to_the_next_matching_proxy() {
+        let proxy_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = config(
+            vec![
+                proxy("proxy-a", proxy_a.local_addr().unwrap().port()),
+                proxy("proxy-b", proxy_b.local_addr().unwrap().port()),
+            ],
+            vec![
+                rule(
+                    "rule-a",
+                    0,
+                    RuleAction::Proxy,
+                    Some("proxy-a"),
+                    &["*.first.example"],
+                ),
+                rule(
+                    "rule-b",
+                    1,
+                    RuleAction::Proxy,
+                    Some("proxy-b"),
+                    &["*.second.example"],
+                ),
+            ],
+        );
+        let harness = harness(&config, "203.0.113.9:443".parse().unwrap()).await;
+        assert_eq!(harness.decision.rule_id.as_deref(), Some("rule-a"));
+        assert!(harness.decision.pending_hosts.is_some());
+        let (accepted, _) = harness.relay.accept().await.unwrap();
+        let (_, mapping) = harness.mapping();
+        let (_shutdown, mut cancel) = watch::channel(false);
+        let request = b"GET / HTTP/1.1\r\nHost: www.second.example\r\n\r\n";
+        let response = b"HTTP/1.1 204 No Content\r\n\r\n";
+        let proxy_side = async {
+            let (mut socket, _) = proxy_b.accept().await.unwrap();
+            socks5_connect(&mut socket).await;
+            let mut received = vec![0; request.len()];
+            socket.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, request);
+            socket.write_all(response).await.unwrap();
+            socket.shutdown().await.unwrap();
+        };
+        let client_side = async {
+            let mut client = harness.client;
+            client.write_all(request).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, response);
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                proxy_side,
+                client_side,
+                transfer(
+                    accepted,
+                    &mapping,
+                    &harness.nat,
+                    &harness.telemetry,
+                    &mut cancel
+                )
+            )
+        })
+        .await
+        .unwrap();
+        let snapshot = harness.telemetry.connections(true, Some(1)).remove(0);
+        assert_eq!(snapshot.action, RuleAction::Proxy);
+        assert_eq!(snapshot.rule_id.as_deref(), Some("rule-b"));
+        assert_eq!(snapshot.rule_name.as_deref(), Some("Rule rule-b"));
+        assert_eq!(snapshot.proxy_id.as_deref(), Some("proxy-b"));
+        assert_eq!(snapshot.proxy_name.as_deref(), Some("Proxy proxy-b"));
+        assert_eq!(
+            snapshot.match_reason.as_deref(),
+            Some("Matched rule: Rule rule-b")
+        );
+        assert_eq!(snapshot.state, ConnectionState::Closed);
+        // The first rule's node must never be dialed.
+        assert!(timeout(Duration::from_millis(150), proxy_a.accept())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn deferred_domain_rule_falls_through_to_a_later_block_rule() {
+        let proxy_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = config(
+            vec![proxy("proxy-a", proxy_a.local_addr().unwrap().port())],
+            vec![
+                rule(
+                    "rule-a",
+                    0,
+                    RuleAction::Proxy,
+                    Some("proxy-a"),
+                    &["*.first.example"],
+                ),
+                rule("rule-b", 1, RuleAction::Block, None, &["*.second.example"]),
+            ],
+        );
+        let harness = harness(&config, "203.0.113.9:443".parse().unwrap()).await;
+        let (accepted, _) = harness.relay.accept().await.unwrap();
+        let (_, mapping) = harness.mapping();
+        let (_shutdown, mut cancel) = watch::channel(false);
+        let request = b"GET / HTTP/1.1\r\nHost: www.second.example\r\n\r\n";
+        let client_side = async {
+            let mut client = harness.client;
+            client.write_all(request).await.unwrap();
+            let mut bytes = Vec::new();
+            // A blocked flow is closed immediately, so a reset is expected here.
+            let _ = client.read_to_end(&mut bytes).await;
+            assert!(bytes.is_empty());
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                client_side,
+                transfer(
+                    accepted,
+                    &mapping,
+                    &harness.nat,
+                    &harness.telemetry,
+                    &mut cancel
+                )
+            )
+        })
+        .await
+        .unwrap();
+        let snapshot = harness.telemetry.connections(true, Some(1)).remove(0);
+        assert_eq!(snapshot.action, RuleAction::Block);
+        assert_eq!(snapshot.rule_id.as_deref(), Some("rule-b"));
+        assert_eq!(snapshot.failure_code.as_deref(), Some("blocked"));
+        assert_eq!(snapshot.state, ConnectionState::Failed);
+        assert!(timeout(Duration::from_millis(150), proxy_a.accept())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn deferred_domain_rule_falls_back_to_the_profile_default_proxy() {
+        let proxy_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_default = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = config(
+            vec![
+                proxy("proxy-a", proxy_a.local_addr().unwrap().port()),
+                proxy("proxy-default", proxy_default.local_addr().unwrap().port()),
+            ],
+            vec![rule(
+                "rule-a",
+                0,
+                RuleAction::Proxy,
+                Some("proxy-a"),
+                &["*.first.example"],
+            )],
+        );
+        config.profiles[0].default_action = RuleAction::Proxy;
+        config.profiles[0].default_proxy_id = Some("proxy-default".into());
+        let harness = harness(&config, "203.0.113.9:443".parse().unwrap()).await;
+        let (accepted, _) = harness.relay.accept().await.unwrap();
+        let (_, mapping) = harness.mapping();
+        let (_shutdown, mut cancel) = watch::channel(false);
+        let request = b"GET / HTTP/1.1\r\nHost: www.other.example\r\n\r\n";
+        let response = b"HTTP/1.1 204 No Content\r\n\r\n";
+        let proxy_side = async {
+            let (mut socket, _) = proxy_default.accept().await.unwrap();
+            socks5_connect(&mut socket).await;
+            let mut received = vec![0; request.len()];
+            socket.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, request);
+            socket.write_all(response).await.unwrap();
+            socket.shutdown().await.unwrap();
+        };
+        let client_side = async {
+            let mut client = harness.client;
+            client.write_all(request).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, response);
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                proxy_side,
+                client_side,
+                transfer(
+                    accepted,
+                    &mapping,
+                    &harness.nat,
+                    &harness.telemetry,
+                    &mut cancel
+                )
+            )
+        })
+        .await
+        .unwrap();
+        let snapshot = harness.telemetry.connections(true, Some(1)).remove(0);
+        assert_eq!(snapshot.action, RuleAction::Proxy);
+        assert!(snapshot.rule_id.is_none());
+        assert!(snapshot.rule_name.is_none());
+        assert_eq!(snapshot.proxy_id.as_deref(), Some("proxy-default"));
+        assert_eq!(
+            snapshot.match_reason.as_deref(),
+            Some("Profile default action")
+        );
+        assert_eq!(snapshot.state, ConnectionState::Closed);
+        assert!(timeout(Duration::from_millis(150), proxy_a.accept())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn deferred_domain_rule_falls_back_to_a_blocking_profile_default() {
+        let proxy_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = config(
+            vec![proxy("proxy-a", proxy_a.local_addr().unwrap().port())],
+            vec![rule(
+                "rule-a",
+                0,
+                RuleAction::Proxy,
+                Some("proxy-a"),
+                &["*.first.example"],
+            )],
+        );
+        config.profiles[0].default_action = RuleAction::Block;
+        let harness = harness(&config, "203.0.113.9:443".parse().unwrap()).await;
+        let (accepted, _) = harness.relay.accept().await.unwrap();
+        let (_, mapping) = harness.mapping();
+        let (_shutdown, mut cancel) = watch::channel(false);
+        let request = b"GET / HTTP/1.1\r\nHost: www.other.example\r\n\r\n";
+        let client_side = async {
+            let mut client = harness.client;
+            client.write_all(request).await.unwrap();
+            let mut bytes = Vec::new();
+            // A blocked flow is closed immediately, so a reset is expected here.
+            let _ = client.read_to_end(&mut bytes).await;
+            assert!(bytes.is_empty());
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                client_side,
+                transfer(
+                    accepted,
+                    &mapping,
+                    &harness.nat,
+                    &harness.telemetry,
+                    &mut cancel
+                )
+            )
+        })
+        .await
+        .unwrap();
+        let snapshot = harness.telemetry.connections(true, Some(1)).remove(0);
+        assert_eq!(snapshot.action, RuleAction::Block);
+        assert!(snapshot.rule_id.is_none());
+        assert_eq!(snapshot.failure_code.as_deref(), Some("blocked"));
+        assert_eq!(snapshot.state, ConnectionState::Failed);
+        assert_eq!(snapshot.error.as_deref(), Some("Blocked by routing policy"));
+        assert!(timeout(Duration::from_millis(150), proxy_a.accept())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_domain_skips_domain_rules_and_uses_later_rules_or_default() {
+        // Case A: a later rule without a destination filter matches.
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = destination
+            .local_addr()
+            .unwrap()
+            .to_string()
+            .parse()
+            .unwrap();
+        let direct_config = config(
+            vec![proxy("proxy-a", proxy_a.local_addr().unwrap().port())],
+            vec![
+                rule(
+                    "rule-a",
+                    0,
+                    RuleAction::Proxy,
+                    Some("proxy-a"),
+                    &["*.first.example"],
+                ),
+                rule("rule-b", 1, RuleAction::Direct, None, &[]),
+            ],
+        );
+        let direct_harness = harness(&direct_config, remote).await;
+        let (accepted, _) = direct_harness.relay.accept().await.unwrap();
+        let (_, mapping) = direct_harness.mapping();
+        let (_shutdown, mut cancel) = watch::channel(false);
+        let request = b"\x00\x01\x02\x03";
+        let response = b"ok";
+        let server = async {
+            let (mut socket, _) = destination.accept().await.unwrap();
+            let mut received = vec![0; request.len()];
+            socket.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, request);
+            socket.write_all(response).await.unwrap();
+            socket.shutdown().await.unwrap();
+        };
+        let client_side = async {
+            let mut client = direct_harness.client;
+            client.write_all(request).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, response);
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                server,
+                client_side,
+                transfer(
+                    accepted,
+                    &mapping,
+                    &direct_harness.nat,
+                    &direct_harness.telemetry,
+                    &mut cancel
+                )
+            )
+        })
+        .await
+        .unwrap();
+        let snapshot = direct_harness
+            .telemetry
+            .connections(true, Some(1))
+            .remove(0);
+        assert_eq!(snapshot.action, RuleAction::Direct);
+        assert_eq!(snapshot.rule_id.as_deref(), Some("rule-b"));
+        assert!(snapshot.proxy_id.is_none());
+        assert!(snapshot.domain.is_none());
+        assert_eq!(snapshot.state, ConnectionState::Closed);
+        assert!(timeout(Duration::from_millis(150), proxy_a.accept())
+            .await
+            .is_err());
+
+        // Case B: without another candidate the profile default applies.
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = destination
+            .local_addr()
+            .unwrap()
+            .to_string()
+            .parse()
+            .unwrap();
+        let default_config = config(
+            vec![proxy("proxy-a", proxy_a.local_addr().unwrap().port())],
+            vec![rule(
+                "rule-a",
+                0,
+                RuleAction::Proxy,
+                Some("proxy-a"),
+                &["*.first.example"],
+            )],
+        );
+        let default_harness = harness(&default_config, remote).await;
+        let (accepted, _) = default_harness.relay.accept().await.unwrap();
+        let (_, mapping) = default_harness.mapping();
+        let (_shutdown, mut cancel) = watch::channel(false);
+        let request = b"\x00\x01\x02\x03";
+        let response = b"ok";
+        let server = async {
+            let (mut socket, _) = destination.accept().await.unwrap();
+            let mut received = vec![0; request.len()];
+            socket.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, request);
+            socket.write_all(response).await.unwrap();
+            socket.shutdown().await.unwrap();
+        };
+        let client_side = async {
+            let mut client = default_harness.client;
+            client.write_all(request).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, response);
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                server,
+                client_side,
+                transfer(
+                    accepted,
+                    &mapping,
+                    &default_harness.nat,
+                    &default_harness.telemetry,
+                    &mut cancel
+                )
+            )
+        })
+        .await
+        .unwrap();
+        let snapshot = default_harness
+            .telemetry
+            .connections(true, Some(1))
+            .remove(0);
+        assert_eq!(snapshot.action, RuleAction::Direct);
+        assert!(snapshot.rule_id.is_none());
+        assert!(snapshot.proxy_id.is_none());
+        assert!(snapshot.domain.is_none());
+    }
+
+    #[test]
+    fn deferred_proxy_decision_applies_bypass_hosts_and_the_lan_policy_after_the_domain() {
+        let mut config = AppConfig::default();
+        config.settings.bypass_lan = true;
+        let mut allow_lan = proxy("proxy-a", 1080);
+        allow_lan.allow_lan = true;
+        config.proxies = vec![proxy("proxy-a", 1080), allow_lan.clone()];
+        config.rules = vec![rule(
+            "rule-a",
+            0,
+            RuleAction::Proxy,
+            Some("proxy-a"),
+            &["*.corp.example"],
+        )];
+        let remote: SocketAddrV4 = "192.168.1.10:443".parse().unwrap();
+        let decision = Rules::compile(&config).decide(&[owner()], remote);
+        assert!(decision.pending_hosts.is_some());
+        let flow = FlowKey {
+            local: "192.0.2.1:55000".parse().unwrap(),
+            remote,
+        };
+        let mapping = |lan_bypass: bool| Mapping {
+            flow,
+            id: 1,
+            decision: decision.clone(),
+            bypass_hosts: None,
+            lan_bypass,
+            interface: [0, 0],
+        };
+
+        // Private destination + bypassLan: the final proxy decision becomes direct.
+        let (resolved, reason) = resolve_mapping_decision(&mapping(true), Some("www.corp.example"));
+        assert_eq!(resolved.action, RuleAction::Direct);
+        assert_eq!(resolved.rule_id.as_deref(), Some("rule-a"));
+        assert_eq!(reason, Some("Private LAN fallback (allowLan=false)"));
+
+        // A proxy that allows LAN overrides the global bypass.
+        let mut lan_mapping = mapping(true);
+        lan_mapping.decision.proxy = Some(allow_lan.clone());
+        let (resolved, reason) = resolve_mapping_decision(&lan_mapping, Some("www.corp.example"));
+        assert_eq!(resolved.action, RuleAction::Proxy);
+        assert_eq!(
+            resolved.proxy.as_ref().map(|proxy| proxy.id.as_str()),
+            Some("proxy-a")
+        );
+        assert!(reason.is_none());
+
+        // bypassLan disabled: private destinations stay proxied.
+        let (resolved, reason) =
+            resolve_mapping_decision(&mapping(false), Some("www.corp.example"));
+        assert_eq!(resolved.action, RuleAction::Proxy);
+        assert!(reason.is_none());
+
+        // Public destinations are never LAN-bypassed.
+        let public_mapping = Mapping {
+            flow: FlowKey {
+                remote: "203.0.113.2:443".parse().unwrap(),
+                ..flow
+            },
+            id: 1,
+            decision: decision.clone(),
+            bypass_hosts: None,
+            lan_bypass: false,
+            interface: [0, 0],
+        };
+        let (resolved, reason) =
+            resolve_mapping_decision(&public_mapping, Some("www.corp.example"));
+        assert_eq!(resolved.action, RuleAction::Proxy);
+        assert!(reason.is_none());
+
+        // bypassHosts wins before the LAN policy and keeps the matched rule.
+        let mut bypass_mapping = mapping(true);
+        bypass_mapping.bypass_hosts = BypassHosts::parse(&["*.corp.example".into()]).unwrap();
+        let (resolved, reason) =
+            resolve_mapping_decision(&bypass_mapping, Some("www.corp.example"));
+        assert_eq!(resolved.action, RuleAction::Direct);
+        assert_eq!(reason, Some("Bypassed via bypassHosts"));
+        assert_eq!(resolved.rule_id.as_deref(), Some("rule-a"));
+    }
+
+    #[tokio::test]
+    async fn slow_response_after_the_health_deadline_is_delivered_intact() {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let harness = harness(&AppConfig::default(), "203.0.113.9:443".parse().unwrap()).await;
+        let decision = Decision {
+            action: RuleAction::Proxy,
+            proxy: Some(proxy("slow", proxy_listener.local_addr().unwrap().port())),
+            ..Decision::direct()
+        };
+        let (accepted, _) = harness.relay.accept().await.unwrap();
+        let id = harness
+            .telemetry
+            .open(harness.flow, &owner(), &decision, true, None);
+        let mapping = Mapping {
+            flow: harness.flow,
+            id,
+            decision,
+            bypass_hosts: None,
+            lan_bypass: false,
+            interface: [0, 0],
+        };
+        let (_shutdown, mut cancel) = watch::channel(false);
+        let request = b"ping";
+        let response = b"pong";
+        let proxy_side = async {
+            let (mut socket, _) = proxy_listener.accept().await.unwrap();
+            socks5_connect(&mut socket).await;
+            let mut received = vec![0; request.len()];
+            socket.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, request);
+            // Deliberately slower than RESPONSE_TIMEOUT: the relay must not abort.
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            socket.write_all(response).await.unwrap();
+            socket.shutdown().await.unwrap();
+        };
+        let client_side = async {
+            let mut client = harness.client;
+            client.write_all(request).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, response);
+        };
+        timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                proxy_side,
+                client_side,
+                transfer(
+                    accepted,
+                    &mapping,
+                    &harness.nat,
+                    &harness.telemetry,
+                    &mut cancel
+                )
+            )
+        })
+        .await
+        .unwrap();
+        let snapshot = harness.telemetry.connections(true, Some(1)).remove(0);
+        assert_eq!(snapshot.state, ConnectionState::Closed);
+        assert!(snapshot.error.is_none());
+        assert_eq!((snapshot.bytes_up, snapshot.bytes_down), (4, 4));
     }
 }

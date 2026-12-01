@@ -117,10 +117,9 @@ function enterReorder() {
 }
 
 async function finishReorder() {
-  const next = JSON.parse(JSON.stringify(store.config));
-  next.proxies = draftOrder.value;
+  const orderedIds = draftOrder.value.map((p) => p.id);
   reordering.value = false;
-  await store.saveConfig(next);
+  await store.reorderProxies(orderedIds);
 }
 
 function moveProxy(idx: number, delta: number) {

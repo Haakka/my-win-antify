@@ -100,7 +100,7 @@ export const useAppStore = defineStore("app", () => {
   );
   const discoverRemainingSecs = ref<number | null>(null);
   const discoverAutoOffNotice = ref(false);
-  let discoverTimer: number | null = null;
+  let discoverTimer: ReturnType<typeof setInterval> | null = null;
 
   const status = ref<ServiceStatus>(structuredClone(DEFAULT_STATUS));
   const stats = ref<TrafficStats>(structuredClone(DEFAULT_STATS));
@@ -137,6 +137,8 @@ export const useAppStore = defineStore("app", () => {
 
   let client: CoreClient = createCoreClient(mockMode.value);
   let unsub: (() => void) | null = null;
+  let configMutationQueue: Promise<void> = Promise.resolve();
+  let pendingConfigMutations = 0;
 
   const activeProfile = computed<Profile>(() => {
     return (
@@ -194,7 +196,7 @@ export const useAppStore = defineStore("app", () => {
   function syncDiscoverTimer(enabled: boolean) {
     if (!enabled) {
       if (discoverTimer !== null) {
-        window.clearInterval(discoverTimer);
+        globalThis.clearInterval(discoverTimer);
         discoverTimer = null;
       }
       discoverRemainingSecs.value = null;
@@ -205,7 +207,7 @@ export const useAppStore = defineStore("app", () => {
     }
     discoverAutoOffNotice.value = false;
     discoverRemainingSecs.value = 600;
-    discoverTimer = window.setInterval(() => {
+    discoverTimer = globalThis.setInterval(() => {
       if (discoverRemainingSecs.value === null) return;
       if (discoverRemainingSecs.value <= 1) {
         syncDiscoverTimer(false);
@@ -363,137 +365,228 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
-  async function saveConfig(next: AppConfig) {
+  function enqueueConfigMutation<T>(task: () => Promise<T>): Promise<T> {
+    pendingConfigMutations += 1;
     busySaving.value = true;
-    errorMessage.value = null;
-    try {
+    const run = async (): Promise<T> => {
+      errorMessage.value = null;
+      try {
+        return await task();
+      } catch (err) {
+        errorMessage.value = extractErrorMessage(err);
+        throw err;
+      } finally {
+        pendingConfigMutations = Math.max(0, pendingConfigMutations - 1);
+        busySaving.value = pendingConfigMutations > 0;
+      }
+    };
+    const result = configMutationQueue.then(run, run);
+    configMutationQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  function applyConfirmedConfig(saved: AppConfig) {
+    config.value = saved;
+    status.value.activeProfileId = saved.activeProfileId;
+    syncDiscoverTimer(saved.settings.discoverUnmatched);
+  }
+
+  async function mutateConfig(
+    mutator: (draft: AppConfig) => AppConfig | void | false,
+  ): Promise<AppConfig> {
+    return enqueueConfigMutation(async () => {
+      const draft = cloneConfig(config.value);
+      const outcome = mutator(draft);
+      if (outcome === false) {
+        return config.value;
+      }
+      const next = outcome ?? draft;
       const saved = await client.saveConfig(next);
-      config.value = saved;
-      syncDiscoverTimer(saved.settings.discoverUnmatched);
-    } catch (err) {
-      errorMessage.value = extractErrorMessage(err);
-      throw err;
-    } finally {
-      busySaving.value = false;
-    }
+      applyConfirmedConfig(saved);
+      return saved;
+    });
+  }
+
+  async function saveConfig(next: AppConfig) {
+    await enqueueConfigMutation(async () => {
+      const saved = await client.saveConfig(cloneConfig(next));
+      applyConfirmedConfig(saved);
+    });
   }
 
   async function restoreConfigBackup() {
-    busySaving.value = true;
-    errorMessage.value = null;
-    try {
-      config.value = await client.restoreConfigBackup();
+    await enqueueConfigMutation(async () => {
+      const restored = await client.restoreConfigBackup();
+      applyConfirmedConfig(restored);
       status.value = await client.getStatus();
-    } catch (err) {
-      errorMessage.value = extractErrorMessage(err);
-      throw err;
-    } finally {
-      busySaving.value = false;
-    }
+    });
   }
 
   async function upsertProxy(proxy: ProxyConfig) {
-    const next = JSON.parse(JSON.stringify(config.value)) as AppConfig;
-    const idx = next.proxies.findIndex((p) => p.id === proxy.id);
-    if (idx >= 0) {
-      next.proxies[idx] = proxy;
-    } else {
-      next.proxies.push(proxy);
-    }
-    await saveConfig(next);
+    const incoming = cloneConfig(proxy);
+    await mutateConfig((next) => {
+      const idx = next.proxies.findIndex((p) => p.id === incoming.id);
+      if (idx >= 0) {
+        next.proxies[idx] = incoming;
+      } else {
+        next.proxies.push(incoming);
+      }
+    });
   }
 
   async function deleteProxy(proxyId: string) {
-    const next = JSON.parse(JSON.stringify(config.value)) as AppConfig;
-    next.proxies = next.proxies.filter((p) => p.id !== proxyId);
-    for (const r of next.rules) {
-      if (r.proxyId === proxyId) {
-        r.proxyId = next.proxies[0]?.id ?? null;
+    await mutateConfig((next) => {
+      next.proxies = next.proxies.filter((p) => p.id !== proxyId);
+      for (const r of next.rules) {
+        if (r.proxyId === proxyId) {
+          r.proxyId = next.proxies[0]?.id ?? null;
+        }
       }
-    }
-    for (const p of next.profiles) {
-      if (p.defaultProxyId === proxyId) {
-        p.defaultProxyId = next.proxies[0]?.id ?? null;
+      for (const p of next.profiles) {
+        if (p.defaultProxyId === proxyId) {
+          p.defaultProxyId = next.proxies[0]?.id ?? null;
+        }
       }
-    }
-    await saveConfig(next);
+    });
+  }
+
+  async function reorderProxies(orderedIds: string[]) {
+    const order = orderedIds.slice();
+    await mutateConfig((next) => {
+      const byId = new Map(next.proxies.map((p) => [p.id, p]));
+      const reordered: ProxyConfig[] = [];
+      for (const id of order) {
+        const proxy = byId.get(id);
+        if (proxy) {
+          reordered.push(proxy);
+          byId.delete(id);
+        }
+      }
+      for (const remaining of byId.values()) {
+        reordered.push(remaining);
+      }
+      next.proxies = reordered;
+    });
   }
 
   async function upsertRule(rule: Rule) {
-    const next = JSON.parse(JSON.stringify(config.value)) as AppConfig;
-    const idx = next.rules.findIndex((r) => r.id === rule.id);
-    if (idx >= 0) {
-      next.rules[idx] = rule;
-    } else {
-      next.rules.push(rule);
-    }
-    await saveConfig(next);
+    const incoming = cloneConfig(rule);
+    await mutateConfig((next) => {
+      const idx = next.rules.findIndex((r) => r.id === incoming.id);
+      if (idx >= 0) {
+        next.rules[idx] = incoming;
+      } else {
+        next.rules.push(incoming);
+      }
+    });
   }
 
   async function deleteRule(ruleId: string) {
-    const next = JSON.parse(JSON.stringify(config.value)) as AppConfig;
-    next.rules = next.rules.filter((r) => r.id !== ruleId);
-    await saveConfig(next);
+    await mutateConfig((next) => {
+      next.rules = next.rules.filter((r) => r.id !== ruleId);
+    });
   }
 
   async function toggleRule(ruleId: string, enabled: boolean) {
-    const next = JSON.parse(JSON.stringify(config.value)) as AppConfig;
-    const rule = next.rules.find((r) => r.id === ruleId);
-    if (!rule) return;
-    rule.enabled = enabled;
-    await saveConfig(next);
+    await mutateConfig((next) => {
+      const rule = next.rules.find((r) => r.id === ruleId);
+      if (!rule) return false;
+      rule.enabled = enabled;
+    });
   }
 
   async function toggleRuleNetworkLock(ruleId: string, networkLock: boolean) {
-    const next = JSON.parse(JSON.stringify(config.value)) as AppConfig;
-    const rule = next.rules.find((r) => r.id === ruleId);
-    if (!rule) return;
-    rule.networkLock = networkLock;
-    await saveConfig(next);
+    await mutateConfig((next) => {
+      const rule = next.rules.find((r) => r.id === ruleId);
+      if (!rule) return false;
+      rule.networkLock = networkLock;
+    });
+  }
+
+  async function reorderRules(orderedIds: string[]) {
+    const priorityMap = new Map<string, number>();
+    orderedIds.forEach((id, idx) => {
+      priorityMap.set(id, (idx + 1) * 10);
+    });
+    await mutateConfig((next) => {
+      for (const rule of next.rules) {
+        const priority = priorityMap.get(rule.id);
+        if (priority !== undefined) {
+          rule.priority = priority;
+        }
+      }
+    });
   }
 
   async function upsertProfile(profile: Profile) {
-    const next = JSON.parse(JSON.stringify(config.value)) as AppConfig;
-    const idx = next.profiles.findIndex((p) => p.id === profile.id);
-    if (idx >= 0) {
-      next.profiles[idx] = profile;
-    } else {
-      next.profiles.push(profile);
-    }
-    await saveConfig(next);
+    const incoming = cloneConfig(profile);
+    await mutateConfig((next) => {
+      const idx = next.profiles.findIndex((p) => p.id === incoming.id);
+      if (idx >= 0) {
+        next.profiles[idx] = incoming;
+      } else {
+        next.profiles.push(incoming);
+      }
+    });
   }
 
   async function deleteProfile(profileId: string) {
-    if (config.value.profiles.length <= 1) return;
-    const next = JSON.parse(JSON.stringify(config.value)) as AppConfig;
-    next.profiles = next.profiles.filter((p) => p.id !== profileId);
-    next.rules = next.rules.filter((r) => r.profileId !== profileId);
-    if (next.activeProfileId === profileId) {
-      next.activeProfileId = next.profiles[0].id;
-    }
-    await saveConfig(next);
+    await mutateConfig((next) => {
+      if (next.profiles.length <= 1) return false;
+      const remaining = next.profiles.filter((p) => p.id !== profileId);
+      if (remaining.length === next.profiles.length || remaining.length === 0) {
+        return false;
+      }
+      next.profiles = remaining;
+      next.rules = next.rules.filter((r) => r.profileId !== profileId);
+      next.automation.wifiRules = next.automation.wifiRules.filter(
+        (r) => r.profileId !== profileId,
+      );
+      if (
+        next.activeProfileId === profileId ||
+        !remaining.some((p) => p.id === next.activeProfileId)
+      ) {
+        next.activeProfileId = remaining[0].id;
+      }
+    });
   }
 
   async function setActiveProfile(profileId: string) {
-    errorMessage.value = null;
     try {
-      config.value = await client.setActiveProfile(profileId);
-      status.value.activeProfileId = profileId;
-    } catch (err) {
-      errorMessage.value = extractErrorMessage(err);
+      await enqueueConfigMutation(async () => {
+        const updated = await client.setActiveProfile(profileId);
+        applyConfirmedConfig(updated);
+      });
+    } catch {
+      // errorMessage is already recorded by enqueueConfigMutation.
     }
   }
 
   async function updateSettings(patch: Partial<GeneralSettings>) {
-    const next = JSON.parse(JSON.stringify(config.value)) as AppConfig;
-    next.settings = { ...next.settings, ...patch };
-    await saveConfig(next);
+    const incoming = cloneConfig(patch);
+    await mutateConfig((next) => {
+      next.settings = { ...next.settings, ...incoming };
+    });
   }
 
-  async function updateAutomation(automation: AutomationConfig) {
-    const next = JSON.parse(JSON.stringify(config.value)) as AppConfig;
-    next.automation = automation;
-    await saveConfig(next);
+  async function updateAutomation(
+    automation:
+      | AutomationConfig
+      | ((current: AutomationConfig) => AutomationConfig),
+  ) {
+    if (typeof automation === "function") {
+      await mutateConfig((next) => {
+        next.automation = cloneConfig(automation(cloneConfig(next.automation)));
+      });
+      return;
+    }
+    const incoming = cloneConfig(automation);
+    await mutateConfig((next) => {
+      next.automation = incoming;
+    });
   }
 
   async function exportConfigBackup(
@@ -503,19 +596,12 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function importConfigBackup(json: string): Promise<AppConfig> {
-    busySaving.value = true;
-    errorMessage.value = null;
-    try {
+    return enqueueConfigMutation(async () => {
       const saved = await client.importConfigBackup(json);
-      config.value = saved;
+      applyConfirmedConfig(saved);
       status.value = await client.getStatus();
       return saved;
-    } catch (err) {
-      errorMessage.value = extractErrorMessage(err);
-      throw err;
-    } finally {
-      busySaving.value = false;
-    }
+    });
   }
 
   async function exportRulesJson(profileId: string | null): Promise<string> {
@@ -527,11 +613,14 @@ export const useAppStore = defineStore("app", () => {
     profileId: string,
     dryRun: boolean,
   ): Promise<RulesImportPreview> {
-    const res = await client.importRulesJson(json, profileId, dryRun);
-    if (!dryRun) {
-      config.value = await client.getConfig();
+    if (dryRun) {
+      return client.importRulesJson(json, profileId, true);
     }
-    return res;
+    return enqueueConfigMutation(async () => {
+      const res = await client.importRulesJson(json, profileId, false);
+      applyConfirmedConfig(await client.getConfig());
+      return res;
+    });
   }
 
   async function refreshTrafficHistory(
@@ -717,14 +806,17 @@ export const useAppStore = defineStore("app", () => {
     setMockMode,
     reconnectService,
     toggleEngine,
+    mutateConfig,
     saveConfig,
     restoreConfigBackup,
     upsertProxy,
     deleteProxy,
+    reorderProxies,
     upsertRule,
     deleteRule,
     toggleRule,
     toggleRuleNetworkLock,
+    reorderRules,
     upsertProfile,
     deleteProfile,
     setActiveProfile,
@@ -751,6 +843,10 @@ export const useAppStore = defineStore("app", () => {
     openQuickAddRule,
   };
 });
+
+function cloneConfig<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
 
 function extractErrorMessage(err: unknown): string {
   if (typeof err === "string") return err;

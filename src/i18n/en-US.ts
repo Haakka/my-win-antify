@@ -161,7 +161,8 @@ export const enUS = {
     fallbackDirectHelp:
       "Fall back to direct connection when upstream fails; overridden if Network Lock is enabled on the rule.",
     allowLan: "Allow Private LAN",
-    allowLanHelp: "Allow forwarding private/LAN IPv4 ranges through this proxy.",
+    allowLanHelp:
+      "Allow forwarding private/LAN traffic through this proxy even when global Bypass LAN Addresses is enabled (explicit Block rules and loopback bypass still take precedence).",
     interface: "Network Interface",
     interfacePlaceholder: "Select NIC...",
     interfaceDirectHelp: "Required: choose the local network adapter for direct outbound dialing.",
@@ -395,7 +396,8 @@ export const enUS = {
     language: "Language / 语言",
     languageDesc: "Instantly switches UI labels, dates, and relative timestamps",
     bypassLan: "Bypass LAN Addresses",
-    bypassLanDesc: "Keep 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 direct",
+    bypassLanDesc:
+      "Keep 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, and private IPv6 direct by default; turning this off or enabling Allow Private LAN on a proxy allows proxying them (loopback, local IPs, and Block rules always apply)",
     launchAtLogin: "Launch at Login",
     launchAtLoginDesc: "Auto-start MyWinAntify when signing into Windows (HKCU Run)",
     autoStart: "Auto-Start Proxy Engine",

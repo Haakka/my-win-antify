@@ -505,6 +505,29 @@ export class MockCoreClient implements CoreClient {
   }
 
   async saveConfig(config: AppConfig): Promise<AppConfig> {
+    const profileIds = new Set(config.profiles.map((p) => p.id));
+    if (!profileIds.has(config.activeProfileId)) {
+      throw {
+        code: "validationFailed",
+        message: "Active profile does not exist",
+      };
+    }
+    for (const rule of config.rules) {
+      if (!profileIds.has(rule.profileId)) {
+        throw {
+          code: "validationFailed",
+          message: `Unknown profile for rule ${rule.id}`,
+        };
+      }
+    }
+    for (const wifiRule of config.automation.wifiRules) {
+      if (!wifiRule.ssid.trim() || !profileIds.has(wifiRule.profileId)) {
+        throw {
+          code: "validationFailed",
+          message: `Invalid SSID or profile for Wi-Fi rule ${wifiRule.id}`,
+        };
+      }
+    }
     this.config = clone(config);
     this.callbacks?.onConfigChanged(clone(this.config));
     this.emitLog("info", "app", "Configuration Updated", `Profile "${this.config.activeProfileId}"`);

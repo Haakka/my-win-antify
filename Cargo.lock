@@ -2013,6 +2013,7 @@ dependencies = [
 name = "my-win-antify"
 version = "0.5.1"
 dependencies = [
+ "embed-resource",
  "serde",
  "serde_json",
  "shared",

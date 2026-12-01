@@ -219,6 +219,29 @@ impl Telemetry {
         }
     }
 
+    /// Replace the route fields with the final decision once a deferred domain filter
+    /// has been evaluated, so the connection record always shows the rule and proxy
+    /// that actually handled the connection.
+    pub fn resolve_decision(&self, id: u64, decision: &Decision, reason: Option<&str>) {
+        let mut state = self.state.lock().unwrap();
+        let Some(live) = state.active.get_mut(&id) else {
+            return;
+        };
+        let snapshot = &mut live.snapshot;
+        snapshot.action = decision.action;
+        snapshot.rule_id = decision.rule_id.clone();
+        snapshot.rule_name = decision.rule_name.clone();
+        snapshot.proxy_id = decision.proxy.as_ref().map(|proxy| proxy.id.clone());
+        snapshot.proxy_name = decision.proxy.as_ref().map(|proxy| proxy.name.clone());
+        snapshot.match_reason =
+            Some(reason.map_or_else(|| decision.match_reason(), |reason| reason.to_owned()));
+        live.managed = decision.rule_id.is_some() || decision.action != RuleAction::Direct;
+        live.dirty = true;
+        if let Some(rule_id) = decision.rule_id.clone() {
+            state.last_matches.insert(rule_id, crate::now_ms());
+        }
+    }
+
     pub fn route_detail(&self, id: u64, reason: Option<&str>, failure: Option<&str>) {
         if let Some(live) = self.state.lock().unwrap().active.get_mut(&id) {
             if let Some(reason) = reason {

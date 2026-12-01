@@ -16,8 +16,9 @@ use tokio::{net::TcpListener, sync::watch, task::JoinHandle as Task};
 use crate::{
     config::{is_private_or_lan_v4, is_private_or_lan_v6, Policy},
     packet::{parse_dns_query_name, FlowKey, Packet, PacketV6, UdpPacket},
-    process::{self, Decision, Process, ProcessCache},
+    process::{self, proxy_allows_lan, Decision, Process, ProcessCache},
     relay::{self, Mapping, NatKey, NatTable},
+    targets::BypassHosts,
     telemetry::Telemetry,
     udp,
     windivert::{self, Address, Divert, Driver},
@@ -178,13 +179,10 @@ impl Drop for Engine {
     }
 }
 
-fn proxy_allows_lan(decision: &Decision) -> bool {
-    decision.proxy.as_ref().is_some_and(|proxy| proxy.allow_lan)
-}
-
 fn ipv6_action(policy: &Policy, lineage: &[Process], remote: SocketAddrV6) -> RuleAction {
     let decision = policy.rules.decide_ipv6(lineage, remote.port());
-    if decision.action == RuleAction::Proxy
+    if policy.config.settings.bypass_lan
+        && decision.action == RuleAction::Proxy
         && is_private_or_lan_v6(*remote.ip())
         && !proxy_allows_lan(&decision)
     {
@@ -252,6 +250,99 @@ enum Route {
     Block,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteKind {
+    Pass,
+    Direct,
+    Relay,
+    Block,
+}
+
+/// Pure routing plan for one flow. Policy updates compare the old and new plan to
+/// decide whether the live connection must be retired.
+#[derive(Clone, PartialEq, Eq)]
+struct PlannedRoute {
+    kind: RouteKind,
+    decision: Decision,
+    bypass_hosts: Option<Arc<BypassHosts>>,
+    lan_bypass: bool,
+    reason: Option<&'static str>,
+}
+
+/// Everything needed to compute a flow's route: the owner that rules match, the
+/// decision captured when the flow appeared, and whether a SYN was observed.
+struct FlowRouteInput<'a> {
+    owner: &'a Process,
+    bypass: bool,
+    decision: Decision,
+    initial_seq: Option<u32>,
+}
+
+/// Pure UDP routing plan: bypassHosts, DirectInterface, the LAN policy and the
+/// upstream's datagram capabilities decide the final action before telemetry or the
+/// relay session is touched.
+struct UdpPlan {
+    decision: Decision,
+    reason: Option<&'static str>,
+    code: Option<&'static str>,
+    path: Option<udp::Path>,
+}
+
+fn plan_udp_route(
+    policy: &Policy,
+    mut decision: Decision,
+    remote: SocketAddrV4,
+    dns: bool,
+    domain: Option<&str>,
+) -> UdpPlan {
+    let mut reason = None;
+    let mut code = None;
+    let mut path = None;
+    if decision.action == RuleAction::Proxy {
+        let ip = *remote.ip();
+        if policy
+            .bypass_hosts
+            .as_ref()
+            .is_some_and(|hosts| hosts.matches(ip, domain))
+        {
+            reason = Some("Bypassed via bypassHosts");
+        } else if policy.config.settings.bypass_lan
+            && is_private_or_lan_v4(ip)
+            && !proxy_allows_lan(&decision)
+        {
+            reason = Some("Private LAN fallback (allowLan=false)");
+        } else if decision
+            .proxy
+            .as_ref()
+            .is_some_and(|proxy| proxy.protocol == ProxyProtocol::DirectInterface)
+        {
+            // DirectInterface keeps the proxy decision but forwards the datagram
+            // through a socket bound to the selected interface.
+            path = Some(udp::Path::DirectInterface);
+        } else if let Some(proxy) = &decision.proxy {
+            let supports_udp = proxy.protocol == ProxyProtocol::Socks5 && proxy.udp_relay;
+            if supports_udp {
+                path = Some(udp::Path::Associate);
+            } else if dns {
+                path = Some(udp::Path::DnsTcp);
+                reason = Some("DNS-over-TCP via proxy");
+            } else if proxy.fallback_direct && !decision.network_lock {
+                reason = Some("Fallback direct after proxy failure");
+                code = Some("protocol_error");
+            }
+        }
+        if reason.is_some() && path.is_none() {
+            decision.use_direct();
+        }
+    }
+    UdpPlan {
+        decision,
+        reason,
+        code,
+        path,
+    }
+}
+
 impl Flow {
     fn new(owner: Process, decision: Decision, bypass: bool, endpoint: Option<u64>) -> Self {
         Self {
@@ -272,38 +363,77 @@ impl Runtime {
     }
 
     fn on_policy_updated(&self, new_policy: Arc<Policy>) {
-        let mut flows = self.flows.lock().unwrap();
         let previous = self.policy();
+        if previous.routing_equivalent(&new_policy) {
+            // Display, logging and automation settings cannot change how packets are
+            // routed, so every live relay and NAT mapping keeps running.
+            *self.policy.write().unwrap() = new_policy;
+            return;
+        }
+        let mut flows = self.flows.lock().unwrap();
         let FlowTable {
             active,
             retired_relays,
         } = &mut *flows;
-        active.retain(|&key, flow| {
-            if matches!(flow.route, Some(Route::Relay(_))) {
-                // Retire the reflected socket. Only a fresh SYN can reuse its tuple.
-                retired_relays.insert(
-                    key,
-                    RetiredRelay {
-                        initial_seq: flow.initial_seq,
-                        endpoint: flow.endpoint,
-                        since: Instant::now(),
-                    },
-                );
-                return false;
+        let mut retired = Vec::new();
+        for (&key, flow) in active.iter() {
+            // Re-evaluate the flow exactly like a new SYN would, including the domain
+            // the relay already sniffed and its final rule/proxy/upstream.
+            let domain = self.nat.domain(NatKey::from_flow(key));
+            let old_plan = self.plan_route(
+                key,
+                FlowRouteInput {
+                    owner: &flow.owner,
+                    bypass: flow.bypass,
+                    decision: flow.decision.clone(),
+                    initial_seq: flow.initial_seq,
+                },
+                &previous,
+                domain.as_deref(),
+            );
+            let (owner, decision, bypass) = self.classify(flow.owner.pid, key.remote, &new_policy);
+            let new_plan = self.plan_route(
+                key,
+                FlowRouteInput {
+                    owner: &owner,
+                    bypass,
+                    decision,
+                    initial_seq: flow.initial_seq,
+                },
+                &new_policy,
+                domain.as_deref(),
+            );
+            if old_plan != new_plan {
+                retired.push(key);
             }
-            if flow.decision.action != RuleAction::Proxy {
-                let (_, decision, bypass) = self.classify(flow.owner.pid, key.remote, &new_policy);
-                if flow.decision == decision
-                    && flow.bypass == bypass
-                    && previous.must_bypass_v4(key.remote) == new_policy.must_bypass_v4(key.remote)
-                {
-                    return true;
+        }
+        for key in retired {
+            if let Some(flow) = active.remove(&key) {
+                if matches!(flow.route, Some(Route::Relay(_))) {
+                    // Retire the reflected socket. Only a fresh SYN can reuse its tuple.
+                    retired_relays.insert(
+                        key,
+                        RetiredRelay {
+                            initial_seq: flow.initial_seq,
+                            endpoint: flow.endpoint,
+                            since: Instant::now(),
+                        },
+                    );
                 }
+                self.finish(key, flow.route);
             }
-            self.finish(key, flow.route);
-            false
-        });
-        for id in self.nat.clear() {
+        }
+        // Keep mappings of surviving relay flows; drop the rest, including mappings
+        // whose flow is no longer in the table.
+        let live: HashSet<_> = active
+            .iter()
+            .filter(|(_, flow)| matches!(flow.route, Some(Route::Relay(_))))
+            .map(|(&key, _)| key)
+            .collect();
+        for id in self
+            .nat
+            .remove_unless(|mapping| live.contains(&mapping.flow))
+        {
             self.telemetry.finish(id, None);
         }
         let mut policy = self.policy.write().unwrap();
@@ -550,7 +680,7 @@ impl Runtime {
         };
         let dns = key.remote.port() == 53;
         let domain = dns.then(|| parse_dns_query_name(packet.payload)).flatten();
-        let (owner, mut decision, bypass) = self.classify_matching(pid, &policy, |lineage| {
+        let (owner, decision, bypass) = self.classify_matching(pid, &policy, |lineage| {
             policy
                 .rules
                 .decide_datagram(lineage, key.remote, domain.as_deref())
@@ -559,42 +689,8 @@ impl Runtime {
             return true;
         }
 
-        let mut reason = None;
-        let mut code = None;
-        let mut path = None;
-        if decision.action == RuleAction::Proxy {
-            let ip = *key.remote.ip();
-            if policy
-                .bypass_hosts
-                .as_ref()
-                .is_some_and(|hosts| hosts.matches(ip, domain.as_deref()))
-            {
-                reason = Some("Bypassed via bypassHosts");
-            } else if decision
-                .proxy
-                .as_ref()
-                .is_some_and(|proxy| proxy.protocol == ProxyProtocol::DirectInterface)
-            {
-                reason = Some("DirectInterface uses the app's UDP socket");
-            } else if !dns && is_private_or_lan_v4(ip) && !proxy_allows_lan(&decision) {
-                reason = Some("Private LAN fallback (allowLan=false)");
-            } else if let Some(proxy) = &decision.proxy {
-                let supports_udp = proxy.protocol == ProxyProtocol::Socks5 && proxy.udp_relay;
-                if supports_udp {
-                    path = Some(udp::Path::Associate);
-                } else if dns {
-                    path = Some(udp::Path::DnsTcp);
-                    reason = Some("DNS-over-TCP via proxy");
-                } else if proxy.fallback_direct && !decision.network_lock {
-                    reason = Some("Fallback direct after proxy failure");
-                    code = Some("protocol_error");
-                }
-            }
-            if reason.is_some() && path.is_none() {
-                decision.use_direct();
-            }
-        }
-
+        let plan = plan_udp_route(&policy, decision, key.remote, dns, domain.as_deref());
+        let decision = plan.decision;
         let settings = &policy.config.settings;
         let visible = settings.record_connections
             && (decision.rule_id.is_some()
@@ -611,7 +707,7 @@ impl Runtime {
             domain,
             Some(&policy.config.active_profile_id),
         );
-        self.telemetry.route_detail(id, reason, code);
+        self.telemetry.route_detail(id, plan.reason, plan.code);
         match decision.action {
             RuleAction::Direct => {
                 self.telemetry.bytes(id, packet.payload.len(), 0);
@@ -625,7 +721,7 @@ impl Runtime {
                 false
             }
             RuleAction::Proxy => {
-                if let (Some(path), Some(proxy)) = (path, decision.proxy) {
+                if let (Some(path), Some(proxy)) = (plan.path, decision.proxy) {
                     let allow_fallback = proxy.fallback_direct && !decision.network_lock;
                     self.udp.submit(
                         udp::Request {
@@ -745,6 +841,96 @@ impl Runtime {
         route
     }
 
+    fn plan_route(
+        &self,
+        key: FlowKey,
+        flow: FlowRouteInput<'_>,
+        policy: &Policy,
+        domain: Option<&str>,
+    ) -> PlannedRoute {
+        let FlowRouteInput {
+            owner,
+            bypass,
+            decision,
+            initial_seq,
+        } = flow;
+        if bypass || owner.pid == self.pid || policy.must_bypass_v4(key.remote) {
+            return PlannedRoute {
+                kind: RouteKind::Pass,
+                decision: Decision::direct(),
+                bypass_hosts: None,
+                lan_bypass: false,
+                reason: None,
+            };
+        }
+        let remote_ip = *key.remote.ip();
+        let deferred = decision.pending_hosts.is_some();
+        let mut decision = decision;
+        let mut bypass_hosts = None;
+        let mut lan_bypass = false;
+        let mut reason = None;
+        if deferred && domain.is_none() {
+            // The destination filter still needs the sniffed domain. Keep the candidate
+            // chain intact and let the relay apply bypassHosts and the LAN policy once
+            // the final rule is known.
+            lan_bypass = policy.config.settings.bypass_lan && is_private_or_lan_v4(remote_ip);
+            bypass_hosts = policy.bypass_hosts.clone();
+        } else {
+            decision = decision.resolve_domain(remote_ip, domain);
+            if decision.action == RuleAction::Proxy {
+                let hosts = policy.bypass_hosts.as_ref();
+                // With a sniffed domain bypassHosts is decided exactly; without one only
+                // pure IP matches can be applied here and the relay finishes the rest.
+                let bypass_host = match domain {
+                    Some(domain) => {
+                        hosts.is_some_and(|hosts| hosts.matches(remote_ip, Some(domain)))
+                    }
+                    None => hosts.is_some_and(|hosts| hosts.matches_ip(remote_ip)),
+                };
+                let bypass_private_lan = policy.config.settings.bypass_lan
+                    && is_private_or_lan_v4(remote_ip)
+                    && !proxy_allows_lan(&decision);
+                if bypass_host || bypass_private_lan {
+                    decision.use_direct();
+                    reason = Some(if bypass_host {
+                        "Bypassed via bypassHosts"
+                    } else {
+                        "Private LAN fallback (allowLan=false)"
+                    });
+                    lan_bypass = bypass_private_lan;
+                } else if domain.is_none() {
+                    if let Some(hosts) = hosts.filter(|hosts| hosts.needs_domain(remote_ip)) {
+                        bypass_hosts = Some(Arc::clone(hosts));
+                    }
+                }
+            }
+        }
+        // Only new SYNs can establish a transparent relay. A connection already
+        // established before StartEngine continues on its original direct socket.
+        let mut needs_relay = deferred || decision.action == RuleAction::Proxy;
+        if initial_seq.is_none() && needs_relay {
+            decision = Decision::direct();
+            bypass_hosts = None;
+            lan_bypass = false;
+            reason = Some("TCP connection established before interception");
+            needs_relay = false;
+        }
+        let kind = if needs_relay {
+            RouteKind::Relay
+        } else if decision.action == RuleAction::Block {
+            RouteKind::Block
+        } else {
+            RouteKind::Direct
+        };
+        PlannedRoute {
+            kind,
+            decision,
+            bypass_hosts,
+            lan_bypass,
+            reason,
+        }
+    }
+
     fn select_route(
         &self,
         key: FlowKey,
@@ -752,77 +938,76 @@ impl Runtime {
         policy: &Policy,
         interface: [u32; 2],
     ) -> Route {
-        if flow.bypass || flow.owner.pid == self.pid || policy.must_bypass_v4(key.remote) {
+        let plan = self.plan_route(
+            key,
+            FlowRouteInput {
+                owner: &flow.owner,
+                bypass: flow.bypass,
+                decision: flow.decision.clone(),
+                initial_seq: flow.initial_seq,
+            },
+            policy,
+            None,
+        );
+        self.apply_plan(key, flow, policy, plan, interface)
+    }
+
+    fn apply_plan(
+        &self,
+        key: FlowKey,
+        flow: &Flow,
+        policy: &Policy,
+        plan: PlannedRoute,
+        interface: [u32; 2],
+    ) -> Route {
+        if plan.kind == RouteKind::Pass {
             return Route::Pass;
-        }
-        let mut decision = flow.decision.clone();
-        let remote_ip = *key.remote.ip();
-        let mut bypass_hosts = None;
-        let mut reason = None;
-        if decision.action == RuleAction::Proxy {
-            let hosts = policy.bypass_hosts.as_ref();
-            let bypass_ip = hosts.is_some_and(|hosts| hosts.matches_ip(remote_ip));
-            let bypass_lan = is_private_or_lan_v4(remote_ip) && !proxy_allows_lan(&decision);
-            if bypass_ip || bypass_lan {
-                decision.use_direct();
-                reason = Some(if bypass_ip {
-                    "Bypassed via bypassHosts"
-                } else {
-                    "Private LAN fallback (allowLan=false)"
-                });
-            } else if let Some(hosts) = hosts.filter(|hosts| hosts.needs_domain(remote_ip)) {
-                bypass_hosts = Some(Arc::clone(hosts));
-            }
-        }
-        // Only new SYNs can establish a transparent relay. A connection already
-        // established before StartEngine continues on its original direct socket.
-        let needs_relay = decision.pending_hosts.is_some() || decision.action == RuleAction::Proxy;
-        if flow.initial_seq.is_none() && needs_relay {
-            decision = Decision::direct();
-            reason = Some("TCP connection established before interception");
         }
         let settings = &policy.config.settings;
         let visible = settings.record_connections
-            && (decision.rule_id.is_some()
+            && (plan.decision.rule_id.is_some()
                 || settings.discover_unmatched
-                || decision.action != RuleAction::Direct);
+                || plan.decision.action != RuleAction::Direct);
         let id = self.telemetry.open(
             key,
             &flow.owner,
-            &decision,
+            &plan.decision,
             visible,
             Some(&policy.config.active_profile_id),
         );
-        if reason.is_some() {
-            self.telemetry.route_detail(id, reason, None);
+        if let Some(reason) = plan.reason {
+            self.telemetry.route_detail(id, Some(reason), None);
         }
-        if decision.pending_hosts.is_some() || decision.action == RuleAction::Proxy {
-            let mapping = Mapping {
-                flow: key,
-                id,
-                decision,
-                bypass_hosts,
-                interface,
-            };
-            return if self.nat.insert(NatKey::from_flow(key), mapping) {
-                Route::Relay(id)
-            } else {
-                self.telemetry
-                    .route_detail(id, None, Some("protocol_error"));
-                self.telemetry.finish(
+        match plan.kind {
+            RouteKind::Pass => Route::Pass,
+            RouteKind::Relay => {
+                let mapping = Mapping {
+                    flow: key,
                     id,
-                    Some("The reflected TCP endpoint is already in use".into()),
-                );
+                    decision: plan.decision,
+                    bypass_hosts: plan.bypass_hosts,
+                    lan_bypass: plan.lan_bypass,
+                    interface,
+                };
+                if self.nat.insert(NatKey::from_flow(key), mapping) {
+                    Route::Relay(id)
+                } else {
+                    self.telemetry
+                        .route_detail(id, None, Some("protocol_error"));
+                    self.telemetry.finish(
+                        id,
+                        Some("The reflected TCP endpoint is already in use".into()),
+                    );
+                    Route::Block
+                }
+            }
+            RouteKind::Block => {
+                self.telemetry.route_detail(id, None, Some("blocked"));
+                self.telemetry
+                    .finish(id, Some("Blocked by routing policy".into()));
                 Route::Block
-            };
-        }
-        if decision.action == RuleAction::Block {
-            self.telemetry.route_detail(id, None, Some("blocked"));
-            self.telemetry
-                .finish(id, Some("Blocked by routing policy".into()));
-            Route::Block
-        } else {
-            Route::Direct(id)
+            }
+            RouteKind::Direct => Route::Direct(id),
         }
     }
 
@@ -872,7 +1057,14 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::{AppConfig, ConnectionState, ProxyConfig, ProxyProtocol, Rule, RuleMatcher};
+    use shared::{
+        AppConfig, ConnectionState, ProxyConfig, ProxyProtocol, Rule, RuleMatcher, ThemeMode,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        time::timeout,
+    };
 
     const OWNER: u32 = u32::MAX - 1;
 
@@ -1008,27 +1200,31 @@ mod tests {
 
     #[tokio::test]
     async fn ip_bypass_resolves_proxy_direct_and_domain_bypass_is_carried_to_the_relay() {
-        let mut config = config(RuleAction::Proxy, true);
-        config.settings.bypass_hosts = vec!["203.0.113.0/24".into(), "*.example.org".into()];
-        config.rules[0].target_hosts = vec!["*.example.org".into()];
-        let runtime = runtime(config).await;
+        // A destination IP listed in bypassHosts is dialed directly at SYN time when the
+        // matched rule has no deferred domain filter.
+        let mut bypass_config = config(RuleAction::Proxy, true);
+        bypass_config.settings.bypass_hosts = vec!["203.0.113.0/24".into(), "*.example.org".into()];
+        let bypass_runtime = runtime(bypass_config).await;
         let mut key = FlowKey {
             local: "192.0.2.1:55000".parse().unwrap(),
             remote: "203.0.113.2:443".parse().unwrap(),
         };
-        seed(&runtime, key);
-        let Route::Direct(id) = runtime.route(&syn(key, 3), [0, 0]) else {
+        seed(&bypass_runtime, key);
+        let Route::Direct(id) = bypass_runtime.route(&syn(key, 3), [0, 0]) else {
             panic!("The IP bypass must resolve to Direct");
         };
-        assert!(runtime.nat.find(NatKey::from_flow(key)).is_none());
-        let snapshot = runtime.telemetry.connections(false, Some(1)).remove(0);
+        assert!(bypass_runtime.nat.find(NatKey::from_flow(key)).is_none());
+        let snapshot = bypass_runtime
+            .telemetry
+            .connections(false, Some(1))
+            .remove(0);
         assert_eq!(snapshot.id, id);
         assert_eq!(snapshot.action, RuleAction::Direct);
         assert_eq!(snapshot.rule_id.as_deref(), Some("test-rule"));
         assert!(snapshot.proxy_id.is_none());
 
         let owner = Process::unknown(OWNER);
-        let policy = runtime.policy();
+        let policy = bypass_runtime.policy();
         let midstream = Flow::new(
             owner.clone(),
             policy.rules.decide(&[owner], key.remote),
@@ -1036,24 +1232,46 @@ mod tests {
             None,
         );
         assert!(matches!(
-            runtime.select_route(key, &midstream, &policy, [0, 0]),
+            bypass_runtime.select_route(key, &midstream, &policy, [0, 0]),
             Route::Direct(_)
         ));
-        let snapshot = runtime.telemetry.connections(false, Some(1)).remove(0);
+        let snapshot = bypass_runtime
+            .telemetry
+            .connections(false, Some(1))
+            .remove(0);
         assert_eq!(snapshot.rule_id.as_deref(), Some("test-rule"));
 
+        // A rule with a domain filter defers bypassHosts until the relay knows the
+        // domain, so a later Block or another proxy node cannot be skipped.
+        let mut domain_config = config(RuleAction::Proxy, true);
+        domain_config.settings.bypass_hosts = vec!["203.0.113.0/24".into(), "*.example.org".into()];
+        domain_config.rules[0].target_hosts = vec!["*.example.org".into()];
+        let domain_runtime = runtime(domain_config).await;
         key.remote = "198.51.100.2:443".parse().unwrap();
-        seed(&runtime, key);
-        assert!(matches!(
-            runtime.route(&syn(key, 4), [0, 0]),
-            Route::Relay(_)
-        ));
-        let mapping = runtime.nat.find(NatKey::from_flow(key)).unwrap();
+        seed(&domain_runtime, key);
+        let Route::Relay(id) = domain_runtime.route(&syn(key, 4), [0, 0]) else {
+            panic!("The deferred domain rule must start a relay");
+        };
+        let mapping = domain_runtime.nat.find(NatKey::from_flow(key)).unwrap();
         assert!(mapping.decision.pending_hosts.is_some());
         assert!(mapping
             .bypass_hosts
             .unwrap()
             .matches(*key.remote.ip(), Some("www.example.org")));
+        // Without a domain the deferred rule cannot match and the profile default
+        // (Direct) applies.
+        assert_eq!(
+            mapping
+                .decision
+                .resolve_domain(*key.remote.ip(), None)
+                .action,
+            RuleAction::Direct
+        );
+        let snapshot = domain_runtime
+            .telemetry
+            .connections(false, Some(1))
+            .remove(0);
+        assert_eq!(snapshot.id, id);
     }
 
     #[tokio::test]
@@ -1098,5 +1316,559 @@ mod tests {
         assert!(runtime.flows.lock().unwrap().active.is_empty());
         seed(&runtime, key);
         assert!(matches!(runtime.route(&syn(key, 10), [0, 0]), Route::Block));
+    }
+
+    fn seed_with(runtime: &Runtime, key: FlowKey, owner: Process) {
+        let decision = runtime
+            .policy()
+            .rules
+            .decide(std::slice::from_ref(&owner), key.remote);
+        let flow = Flow::new(owner, decision, false, None);
+        runtime.flows.lock().unwrap().active.insert(key, flow);
+    }
+
+    fn proxy_at(port: u16) -> ProxyConfig {
+        ProxyConfig {
+            id: "test-proxy".into(),
+            name: "Test proxy".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port,
+            auth: None,
+            interface_name: None,
+            allow_lan: false,
+            udp_relay: false,
+            skip_tls_verify: false,
+            fallback_direct: false,
+            enabled: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn bypass_lan_setting_controls_private_lan_fallback_for_tcp_ipv6_and_udp() {
+        let key = FlowKey {
+            local: "192.0.2.1:55000".parse().unwrap(),
+            remote: "192.168.1.10:443".parse().unwrap(),
+        };
+        for (bypass_lan, allow_lan) in [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let mut config = config(RuleAction::Proxy, allow_lan);
+            config.settings.bypass_lan = bypass_lan;
+            let runtime = runtime(config).await;
+            seed(&runtime, key);
+            let route = runtime.route(&syn(key, 3), [0, 0]);
+            let snapshot = runtime.telemetry.connections(true, Some(1)).remove(0);
+            let expected = if bypass_lan && !allow_lan {
+                RuleAction::Direct
+            } else {
+                RuleAction::Proxy
+            };
+            let label = format!("tcp bypass_lan={bypass_lan} allow_lan={allow_lan}");
+            assert_eq!(snapshot.action, expected, "{label}");
+            assert_eq!(snapshot.rule_id.as_deref(), Some("test-rule"), "{label}");
+            if expected == RuleAction::Direct {
+                assert!(matches!(route, Route::Direct(_)), "{label}");
+                assert!(snapshot.proxy_id.is_none(), "{label}");
+                assert_eq!(
+                    snapshot.match_reason.as_deref(),
+                    Some("Private LAN fallback (allowLan=false)"),
+                    "{label}"
+                );
+            } else {
+                assert!(matches!(route, Route::Relay(_)), "{label}");
+                assert_eq!(snapshot.proxy_id.as_deref(), Some("test-proxy"), "{label}");
+            }
+
+            let policy = runtime.policy();
+            let remote_v6 = SocketAddrV6::new("fd00::10".parse().unwrap(), 443, 0, 0);
+            assert_eq!(
+                ipv6_action(&policy, &[Process::unknown(OWNER)], remote_v6),
+                expected,
+                "{label}"
+            );
+            let decision = policy.rules.decide(&[Process::unknown(OWNER)], key.remote);
+            let plan = plan_udp_route(&policy, decision, key.remote, false, None);
+            assert_eq!(plan.decision.action, expected, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn profile_default_proxy_honors_bypass_lan_for_private_targets() {
+        let key = FlowKey {
+            local: "192.0.2.1:55000".parse().unwrap(),
+            remote: "10.1.2.3:443".parse().unwrap(),
+        };
+        for (bypass_lan, allow_lan) in [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let mut config = config(RuleAction::Proxy, allow_lan);
+            config.rules.clear();
+            config.settings.bypass_lan = bypass_lan;
+            config.settings.discover_unmatched = true;
+            config.profiles[0].default_action = RuleAction::Proxy;
+            config.profiles[0].default_proxy_id = Some("test-proxy".into());
+            let runtime = runtime(config).await;
+            seed(&runtime, key);
+            let route = runtime.route(&syn(key, 3), [0, 0]);
+            let snapshot = runtime.telemetry.connections(true, Some(1)).remove(0);
+            let expected = if bypass_lan && !allow_lan {
+                RuleAction::Direct
+            } else {
+                RuleAction::Proxy
+            };
+            let label = format!("default bypass_lan={bypass_lan} allow_lan={allow_lan}");
+            assert!(snapshot.rule_id.is_none(), "{label}");
+            assert_eq!(snapshot.action, expected, "{label}");
+            assert_eq!(
+                matches!(route, Route::Relay(_)),
+                expected == RuleAction::Proxy,
+                "{label}"
+            );
+            assert_eq!(
+                snapshot.proxy_id.as_deref(),
+                (expected == RuleAction::Proxy).then_some("test-proxy"),
+                "{label}"
+            );
+            let policy = runtime.policy();
+            let decision = policy.rules.decide(&[Process::unknown(OWNER)], key.remote);
+            let plan = plan_udp_route(&policy, decision, key.remote, false, None);
+            assert_eq!(plan.decision.action, expected, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn block_and_always_bypassed_destinations_ignore_the_lan_policy() {
+        let private = FlowKey {
+            local: "192.0.2.1:55000".parse().unwrap(),
+            remote: "192.168.1.10:443".parse().unwrap(),
+        };
+        for bypass_lan in [true, false] {
+            for allow_lan in [true, false] {
+                let mut config = config(RuleAction::Block, allow_lan);
+                config.settings.bypass_lan = bypass_lan;
+                let runtime = runtime(config).await;
+                seed(&runtime, private);
+                assert!(matches!(
+                    runtime.route(&syn(private, 3), [0, 0]),
+                    Route::Block
+                ));
+                let snapshot = runtime.telemetry.connections(true, Some(1)).remove(0);
+                assert_eq!(snapshot.action, RuleAction::Block);
+                assert_eq!(snapshot.state, ConnectionState::Failed);
+                assert_eq!(snapshot.failure_code.as_deref(), Some("blocked"));
+            }
+        }
+
+        // A blocking profile default ignores the LAN policy for private targets too.
+        for bypass_lan in [true, false] {
+            let mut config = config(RuleAction::Proxy, false);
+            config.rules.clear();
+            config.settings.bypass_lan = bypass_lan;
+            config.profiles[0].default_action = RuleAction::Block;
+            let runtime = runtime(config).await;
+            seed(&runtime, private);
+            assert!(matches!(
+                runtime.route(&syn(private, 3), [0, 0]),
+                Route::Block
+            ));
+            let snapshot = runtime.telemetry.connections(true, Some(1)).remove(0);
+            assert_eq!(snapshot.action, RuleAction::Block);
+            assert_eq!(snapshot.failure_code.as_deref(), Some("blocked"));
+        }
+
+        let mut config = config(RuleAction::Proxy, false);
+        config.proxies.push(ProxyConfig {
+            host: "203.0.113.50".into(),
+            ..proxy_at(1080)
+        });
+        let runtime = runtime(config).await;
+        for remote in ["127.0.0.1:443", "203.0.113.50:1080"] {
+            let key = FlowKey {
+                local: "192.0.2.1:55000".parse().unwrap(),
+                remote: remote.parse().unwrap(),
+            };
+            seed(&runtime, key);
+            assert!(
+                matches!(runtime.route(&syn(key, 3), [0, 0]), Route::Pass),
+                "{remote}"
+            );
+        }
+        let key = FlowKey {
+            local: "192.0.2.1:55000".parse().unwrap(),
+            remote: "198.51.100.1:443".parse().unwrap(),
+        };
+        let owner = Process::unknown(runtime.pid);
+        let decision = runtime
+            .policy()
+            .rules
+            .decide(std::slice::from_ref(&owner), key.remote);
+        runtime
+            .flows
+            .lock()
+            .unwrap()
+            .active
+            .insert(key, Flow::new(owner, decision, false, None));
+        assert!(matches!(runtime.route(&syn(key, 3), [0, 0]), Route::Pass));
+    }
+
+    const FAKE_PID: u32 = 40000;
+
+    fn fake_owner() -> Process {
+        Process::synthetic(FAKE_PID, r"C:\Tests\browser.exe")
+    }
+
+    fn fake_rule(action: RuleAction) -> Rule {
+        Rule {
+            id: "browser".into(),
+            name: "Browser".into(),
+            profile_id: "default".into(),
+            enabled: true,
+            matcher: RuleMatcher::ProcessName {
+                name: "browser.exe".into(),
+                include_children: false,
+            },
+            action,
+            proxy_id: Some("test-proxy".into()),
+            network_lock: false,
+            priority: 0,
+            target_hosts: Vec::new(),
+            target_ports: Vec::new(),
+        }
+    }
+
+    fn browser_config(action: RuleAction, proxy_port: u16) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.proxies.push(proxy_at(proxy_port));
+        config.rules.push(fake_rule(action));
+        config
+    }
+
+    fn pending_config(proxy_port: u16) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.proxies.push(proxy_at(proxy_port));
+        let mut deferred = fake_rule(RuleAction::Proxy);
+        deferred.target_hosts = vec!["*.corp.example".into()];
+        config.rules.push(deferred);
+        config
+    }
+
+    fn reseed(runtime: &Runtime) {
+        runtime
+            .processes
+            .lock()
+            .unwrap()
+            .seed_lineage(vec![fake_owner()]);
+    }
+
+    async fn echo_proxy(listener: TcpListener) {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut greeting = [0; 3];
+                if socket.read_exact(&mut greeting).await.is_err() {
+                    return;
+                }
+                if socket.write_all(&[5, 0]).await.is_err() {
+                    return;
+                }
+                let mut header = [0; 4];
+                if socket.read_exact(&mut header).await.is_err() {
+                    return;
+                }
+                let rest = match header[3] {
+                    1 => 6,
+                    3 => {
+                        let mut len = [0; 1];
+                        if socket.read_exact(&mut len).await.is_err() {
+                            return;
+                        }
+                        usize::from(len[0]) + 2
+                    }
+                    4 => 18,
+                    _ => return,
+                };
+                let mut target = vec![0; rest];
+                if socket.read_exact(&mut target).await.is_err() {
+                    return;
+                }
+                if socket
+                    .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut buffer = [0u8; 1024];
+                loop {
+                    match socket.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(len) => {
+                            if socket.write_all(&buffer[..len]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    async fn exchange(client: &mut TcpStream, payload: &[u8]) {
+        client.write_all(payload).await.unwrap();
+        let mut buffer = vec![0; payload.len()];
+        client.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(buffer, payload);
+    }
+
+    #[tokio::test]
+    async fn non_routing_settings_and_unrelated_rules_keep_live_relay_connections() {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(echo_proxy(proxy_listener));
+
+        let config = browser_config(RuleAction::Proxy, proxy_port);
+        let runtime = runtime(config.clone()).await;
+        reseed(&runtime);
+
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(relay_listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let local: SocketAddrV4 = client.local_addr().unwrap().to_string().parse().unwrap();
+        let flow = FlowKey {
+            local,
+            remote: "203.0.113.2:443".parse().unwrap(),
+        };
+        // relay::run rebuilds the key from the accepted socket, so the mapping is
+        // registered under the reflected tuple (loopback peer) while the flow keeps
+        // the real destination used for dialing and policy evaluation.
+        let nat_key = NatKey::new(local, Ipv4Addr::LOCALHOST);
+        let owner = fake_owner();
+        let decision = runtime
+            .policy()
+            .rules
+            .decide(std::slice::from_ref(&owner), flow.remote);
+        assert_eq!(decision.action, RuleAction::Proxy);
+        let id = runtime.telemetry.open(flow, &owner, &decision, true, None);
+        assert!(runtime.nat.insert(
+            nat_key,
+            Mapping {
+                flow,
+                id,
+                decision: decision.clone(),
+                bypass_hosts: None,
+                lan_bypass: false,
+                interface: [0, 0],
+            }
+        ));
+        {
+            let mut state = Flow::new(owner, decision, false, None);
+            state.route = Some(Route::Relay(id));
+            state.initial_seq = Some(3);
+            runtime.flows.lock().unwrap().active.insert(flow, state);
+        }
+        let (shutdown, cancel) = watch::channel(false);
+        let relay_task = tokio::spawn(relay::run(
+            relay_listener,
+            Arc::clone(&runtime.nat),
+            Arc::clone(&runtime.telemetry),
+            cancel,
+        ));
+
+        exchange(&mut client, b"ping").await;
+
+        // Display-only settings never touch live relays or NAT mappings.
+        let mut display = config.clone();
+        display.settings.theme = ThemeMode::Dark;
+        display.settings.language = "en-US".into();
+        runtime.on_policy_updated(Arc::new(Policy::new(display.clone()).await));
+        assert!(runtime.nat.find(nat_key).is_some());
+        assert!(runtime.flows.lock().unwrap().active.contains_key(&flow));
+        exchange(&mut client, b"pong").await;
+
+        // A rule for an unrelated process is re-evaluated but does not retire this flow.
+        let mut unrelated = display.clone();
+        unrelated.rules.push(Rule {
+            id: "other".into(),
+            name: "Other".into(),
+            profile_id: "default".into(),
+            enabled: true,
+            matcher: RuleMatcher::ProcessName {
+                name: "other.exe".into(),
+                include_children: false,
+            },
+            action: RuleAction::Block,
+            proxy_id: None,
+            network_lock: false,
+            priority: -1,
+            target_hosts: Vec::new(),
+            target_ports: Vec::new(),
+        });
+        reseed(&runtime);
+        runtime.on_policy_updated(Arc::new(Policy::new(unrelated.clone()).await));
+        assert!(runtime.nat.find(nat_key).is_some());
+        assert!(runtime.flows.lock().unwrap().active.contains_key(&flow));
+        exchange(&mut client, b"ping2").await;
+
+        // Changing the rule that this connection actually uses retires it at once.
+        let mut direct = unrelated.clone();
+        direct.rules[0].action = RuleAction::Direct;
+        reseed(&runtime);
+        runtime.on_policy_updated(Arc::new(Policy::new(direct.clone()).await));
+        assert!(runtime.nat.find(nat_key).is_none());
+        assert!(!runtime.flows.lock().unwrap().active.contains_key(&flow));
+        let mut byte = [0u8; 1];
+        let read = timeout(Duration::from_secs(2), client.read(&mut byte))
+            .await
+            .unwrap();
+        assert!(matches!(read, Ok(0) | Err(_)));
+
+        // A fresh SYN with the same tuple follows the new rule.
+        seed_with(&runtime, flow, fake_owner());
+        assert!(matches!(
+            runtime.route(&syn(flow, 9), [0, 0]),
+            Route::Direct(_)
+        ));
+
+        shutdown.send(true).unwrap();
+        relay_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn policy_updates_compare_the_final_domain_route() {
+        let key = FlowKey {
+            local: "192.0.2.1:55000".parse().unwrap(),
+            remote: "203.0.113.2:443".parse().unwrap(),
+        };
+        let config = pending_config(1080);
+        let runtime = runtime(config.clone()).await;
+        reseed(&runtime);
+        seed_with(&runtime, key, fake_owner());
+        assert!(matches!(
+            runtime.route(&syn(key, 3), [0, 0]),
+            Route::Relay(_)
+        ));
+        assert!(runtime.nat.find(NatKey::from_flow(key)).is_some());
+
+        // The sniffed domain does not match the deferred rule: the flow keeps the
+        // profile default, so changing that rule's node must not retire it.
+        runtime
+            .nat
+            .set_domain(NatKey::from_flow(key), "www.other.example");
+        let mut changed = config.clone();
+        changed.proxies[0].port = 1081;
+        reseed(&runtime);
+        runtime.on_policy_updated(Arc::new(Policy::new(changed).await));
+        assert!(runtime.nat.find(NatKey::from_flow(key)).is_some());
+        assert!(runtime.flows.lock().unwrap().active.contains_key(&key));
+
+        // Once the domain matches, a changed node changes the effective path.
+        runtime
+            .nat
+            .set_domain(NatKey::from_flow(key), "www.corp.example");
+        let mut changed = config.clone();
+        changed.proxies[0].port = 1082;
+        reseed(&runtime);
+        runtime.on_policy_updated(Arc::new(Policy::new(changed).await));
+        assert!(runtime.nat.find(NatKey::from_flow(key)).is_none());
+        assert!(!runtime.flows.lock().unwrap().active.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn direct_interface_udp_plan_uses_the_interface_path() {
+        let mut config = AppConfig::default();
+        config.settings.bypass_lan = true;
+        config.settings.bypass_hosts = vec!["203.0.113.9".into()];
+        let policy = Policy::new(config).await;
+        let mut proxy = proxy_at(0);
+        proxy.protocol = ProxyProtocol::DirectInterface;
+        proxy.interface_name = Some("Ethernet".into());
+        let decision = Decision {
+            action: RuleAction::Proxy,
+            proxy: Some(proxy.clone()),
+            ..Decision::direct()
+        };
+        // Public destination: forwarded through the interface-bound socket.
+        let public: SocketAddrV4 = "203.0.113.7:443".parse().unwrap();
+        let plan = plan_udp_route(&policy, decision.clone(), public, false, None);
+        assert_eq!(plan.decision.action, RuleAction::Proxy);
+        assert_eq!(plan.path, Some(udp::Path::DirectInterface));
+        assert!(plan.reason.is_none());
+
+        // bypassHosts still wins.
+        let bypassed: SocketAddrV4 = "203.0.113.9:53".parse().unwrap();
+        let plan = plan_udp_route(&policy, decision.clone(), bypassed, false, None);
+        assert_eq!(plan.decision.action, RuleAction::Direct);
+        assert_eq!(plan.reason, Some("Bypassed via bypassHosts"));
+        assert!(plan.path.is_none());
+
+        // The LAN policy is applied before selecting the interface path.
+        let private: SocketAddrV4 = "192.168.1.10:443".parse().unwrap();
+        let plan = plan_udp_route(&policy, decision.clone(), private, false, None);
+        assert_eq!(plan.decision.action, RuleAction::Direct);
+        assert_eq!(plan.reason, Some("Private LAN fallback (allowLan=false)"));
+        assert!(plan.path.is_none());
+
+        // A DirectInterface proxy that allows LAN keeps the interface path.
+        let mut allow_lan = proxy;
+        allow_lan.allow_lan = true;
+        let decision = Decision {
+            action: RuleAction::Proxy,
+            proxy: Some(allow_lan),
+            ..Decision::direct()
+        };
+        let plan = plan_udp_route(&policy, decision, private, false, None);
+        assert_eq!(plan.decision.action, RuleAction::Proxy);
+        assert_eq!(plan.path, Some(udp::Path::DirectInterface));
+    }
+
+    #[tokio::test]
+    async fn private_dns_resolvers_follow_the_lan_policy_in_udp_routing() {
+        let private: SocketAddrV4 = "192.168.1.1:53".parse().unwrap();
+        let public: SocketAddrV4 = "9.9.9.9:53".parse().unwrap();
+        for (bypass_lan, allow_lan) in [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let mut config = config(RuleAction::Proxy, allow_lan);
+            config.settings.bypass_lan = bypass_lan;
+            let policy = Policy::new(config).await;
+            let decision = policy.rules.decide(&[Process::unknown(OWNER)], private);
+            let plan = plan_udp_route(&policy, decision, private, true, Some("www.example.org"));
+            let label = format!("bypass_lan={bypass_lan} allow_lan={allow_lan}");
+            let expected = if bypass_lan && !allow_lan {
+                RuleAction::Direct
+            } else {
+                RuleAction::Proxy
+            };
+            assert_eq!(plan.decision.action, expected, "{label}");
+            if expected == RuleAction::Direct {
+                assert_eq!(
+                    plan.reason,
+                    Some("Private LAN fallback (allowLan=false)"),
+                    "{label}"
+                );
+                assert!(plan.path.is_none(), "{label}");
+            } else {
+                // udp_relay is disabled, so the original resolver is dialed over TCP.
+                assert_eq!(plan.path, Some(udp::Path::DnsTcp), "{label}");
+                assert_eq!(plan.reason, Some("DNS-over-TCP via proxy"), "{label}");
+            }
+
+            // Public resolvers are never LAN-bypassed.
+            let decision = policy.rules.decide(&[Process::unknown(OWNER)], public);
+            let plan = plan_udp_route(&policy, decision, public, true, Some("www.example.org"));
+            assert_eq!(plan.decision.action, RuleAction::Proxy, "{label}");
+            assert_eq!(plan.path, Some(udp::Path::DnsTcp), "{label}");
+        }
+
+        // A proxy with UDP support uses ASSOCIATE for private resolvers when LAN is allowed.
+        let mut config = config(RuleAction::Proxy, true);
+        config.settings.bypass_lan = true;
+        config.proxies[0].udp_relay = true;
+        let policy = Policy::new(config).await;
+        let decision = policy.rules.decide(&[Process::unknown(OWNER)], private);
+        let plan = plan_udp_route(&policy, decision, private, true, Some("www.example.org"));
+        assert_eq!(plan.decision.action, RuleAction::Proxy);
+        assert_eq!(plan.path, Some(udp::Path::Associate));
     }
 }

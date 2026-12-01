@@ -16,7 +16,6 @@ use tokio::{
 };
 
 use crate::{
-    config::is_private_or_lan_v4,
     packet::{build_inbound_udp, FlowKey, UdpPacket, MAX_UDP_PAYLOAD},
     socks5,
     telemetry::Telemetry,
@@ -31,11 +30,37 @@ const DISPATCH_QUEUE: usize = 128;
 const SESSION_QUEUE: usize = 8;
 const DATAGRAM_LIMIT: usize = 64;
 const SOCKS_HEADER: usize = 10;
-const PUBLIC_DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Path {
     Associate,
     DnsTcp,
+    /// Send datagrams directly through a bound network interface.
+    DirectInterface,
+}
+
+/// Test-only override mapping an interface name to the IPv4 address it should bind.
+/// Production always resolves the address through `network_interfaces::list`.
+#[cfg(test)]
+static INTERFACE_OVERRIDE: std::sync::Mutex<Option<HashMap<String, Ipv4Addr>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn interface_override(interface: &str) -> Option<Ipv4Addr> {
+    INTERFACE_OVERRIDE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|overrides| overrides.get(interface).copied())
+}
+
+#[cfg(test)]
+fn set_interface_override(interface: &str, address: Ipv4Addr) {
+    INTERFACE_OVERRIDE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(interface.to_owned(), address);
 }
 
 pub(crate) struct Request {
@@ -131,6 +156,22 @@ impl Job {
     fn upload(&self, bytes: usize) {
         self.telemetry.activate(self.request.id);
         self.telemetry.bytes(self.request.id, bytes, 0);
+    }
+
+    fn download(&self, bytes: usize) {
+        self.telemetry.activate(self.request.id);
+        self.telemetry.bytes(self.request.id, 0, bytes);
+    }
+
+    fn finish(&self) {
+        self.telemetry.finish(self.request.id, None);
+    }
+
+    /// Report a failure together with the routing reason shown in the connection record.
+    fn fail_with_reason(&self, error: &UpstreamError, reason: &str, update_health: bool) {
+        self.telemetry
+            .route_detail(self.request.id, Some(reason), None);
+        self.fail(error, update_health);
     }
 }
 
@@ -235,7 +276,7 @@ async fn dispatch(
                         dns.spawn(async move { forward_dns(job, &injector).await });
                     }
                     Path::DnsTcp => job.fail(&UpstreamError::protocol("DNS-over-TCP task limit reached"), false),
-                    Path::Associate => {
+                    Path::Associate | Path::DirectInterface => {
                         sessions.retain(|_, session| !session.requests.is_closed());
                         let key = (job.request.key.local, job.request.proxy.id.clone());
                         if sessions.get(&key).is_some_and(|session| session.owner != job.request.owner) {
@@ -252,8 +293,13 @@ async fn dispatch(
                             continue;
                         }
                         let owner = job.request.owner;
+                        let direct = job.request.path == Path::DirectInterface;
                         let (requests, jobs) = mpsc::channel(SESSION_QUEUE);
-                        let task = pipes.spawn(run_session(job, jobs, injector.clone()));
+                        let task = if direct {
+                            pipes.spawn(run_direct_interface(job, jobs, injector.clone()))
+                        } else {
+                            pipes.spawn(run_session(job, jobs, injector.clone()))
+                        };
                         sessions.insert(key, SessionHandle { owner, requests, task });
                     }
                 }
@@ -271,7 +317,12 @@ async fn run_session(first: Job, mut jobs: mpsc::Receiver<Job>, injector: Inject
                 if job.request.key.remote.port() == 53 {
                     forward_dns(job, &injector).await;
                 } else if job.request.allow_fallback {
-                    forward_direct(job, &injector, error.code);
+                    forward_direct(
+                        job,
+                        &injector,
+                        "Fallback direct after proxy failure",
+                        error.code,
+                    );
                 } else {
                     job.fail(&error, true);
                 }
@@ -293,11 +344,10 @@ async fn run_session(first: Job, mut jobs: mpsc::Receiver<Job>, injector: Inject
     association.run(first, jobs, &injector).await;
 }
 
-fn forward_direct(job: Job, injector: &Injector, code: &str) {
+fn forward_direct(job: Job, injector: &Injector, reason: &str, code: &str) {
     let id = job.request.id;
     job.telemetry.resolve_route(id, RuleAction::Direct, true);
-    job.telemetry
-        .route_detail(id, Some("Fallback direct after proxy failure"), Some(code));
+    job.telemetry.route_detail(id, Some(reason), Some(code));
     let len = job.payload().len();
     match injector.direct(&job) {
         Ok(true) => job.upload(len),
@@ -311,12 +361,9 @@ async fn forward_dns(job: Job, injector: &Injector) {
     job.telemetry
         .route_detail(job.request.id, Some("DNS-over-TCP via proxy"), None);
     let payload = job.payload();
-    let resolver = if is_private_or_lan_v4(*key.remote.ip()) {
-        PUBLIC_DNS
-    } else {
-        key.remote
-    };
-    let reply = dns_over_tcp(&job.request.proxy, resolver, payload, || {
+    // The configured resolver is always dialed as-is; a private or LAN resolver must
+    // never be silently replaced with a public one.
+    let reply = dns_over_tcp(&job.request.proxy, key.remote, payload, || {
         job.upload(payload.len())
     })
     .await;
@@ -366,6 +413,259 @@ async fn dns_over_tcp(
     })
     .await
     .map_err(|_| UpstreamError::timeout("DNS-over-TCP timed out"))?
+}
+
+/// Resolve the IPv4 source address a DirectInterface proxy must bind to.
+async fn direct_interface_address(interface: &str) -> Result<Ipv4Addr, UpstreamError> {
+    #[cfg(test)]
+    {
+        if let Some(address) = interface_override(interface) {
+            return Ok(address);
+        }
+    }
+    upstream::interface_address(interface)
+        .await
+        .map_err(|error| UpstreamError {
+            code: "interface_unavailable",
+            is_proxy_fault: false,
+            io: error,
+        })
+}
+
+/// Classify an interface/socket error for the connection diagnostics.
+fn direct_io_error(error: io::Error) -> UpstreamError {
+    match error.kind() {
+        io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable => UpstreamError::destination(error),
+        io::ErrorKind::AddrNotAvailable | io::ErrorKind::InvalidInput => UpstreamError {
+            code: "interface_unavailable",
+            is_proxy_fault: false,
+            io: error,
+        },
+        _ => UpstreamError::from(error),
+    }
+}
+
+const DIRECT_INTERFACE_UNAVAILABLE: &str = "DirectInterface interface unavailable";
+const DIRECT_INTERFACE_FAILED: &str = "DirectInterface UDP relay failed";
+
+/// A UDP socket bound to the address of the selected network interface.
+struct DirectSession {
+    socket: UdpSocket,
+}
+
+impl DirectSession {
+    async fn open(proxy: &ProxyConfig) -> Result<Self, UpstreamError> {
+        let Some(interface) = proxy.interface_name.as_deref() else {
+            return Err(UpstreamError {
+                code: "interface_unavailable",
+                is_proxy_fault: false,
+                io: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "DirectInterface requires a network interface",
+                ),
+            });
+        };
+        let source = direct_interface_address(interface).await?;
+        Self::bind(source).await
+    }
+
+    async fn bind(source: Ipv4Addr) -> Result<Self, UpstreamError> {
+        let socket = UdpSocket::bind(SocketAddrV4::new(source, 0))
+            .await
+            .map_err(|error| UpstreamError {
+                code: "interface_unavailable",
+                is_proxy_fault: false,
+                io: io::Error::new(
+                    error.kind(),
+                    format!("DirectInterface cannot bind {source}: {error}"),
+                ),
+            })?;
+        Ok(Self { socket })
+    }
+
+    async fn run(self, first: Job, mut jobs: mpsc::Receiver<Job>, injector: Injector) {
+        let mut routes = HashMap::<SocketAddrV4, ReplyRoute>::new();
+        let mut pending = VecDeque::new();
+        if let Err(error) = self.send(first, &mut routes, &mut pending).await {
+            fail_pending(&mut pending, &error);
+            return;
+        }
+        let mut buffer = vec![0; MAX_UDP_PAYLOAD];
+        let idle = time::sleep(IDLE_TIMEOUT);
+        tokio::pin!(idle);
+        let mut expire = time::interval(Duration::from_secs(5));
+        loop {
+            tokio::select! {
+                _ = &mut idle => break,
+                result = self.socket.recv_from(&mut buffer) => match result {
+                    Ok((len, SocketAddr::V4(from))) => {
+                        if Self::receive(&buffer[..len], from, &routes, &mut pending, &injector) {
+                            idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let error = direct_io_error(error);
+                        fail_pending(&mut pending, &error);
+                        break;
+                    }
+                },
+                next = jobs.recv() => {
+                    let Some(job) = next else { break };
+                    if let Err(error) = self.send(job, &mut routes, &mut pending).await {
+                        fail_pending(&mut pending, &error);
+                        break;
+                    }
+                    idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
+                }
+                _ = expire.tick() => {
+                    pending.retain(|datagram| datagram.sent.elapsed() < IDLE_TIMEOUT);
+                    routes.retain(|_, route| route.last_sent.elapsed() < IDLE_TIMEOUT);
+                }
+            }
+        }
+    }
+
+    async fn send(
+        &self,
+        mut job: Job,
+        routes: &mut HashMap<SocketAddrV4, ReplyRoute>,
+        pending: &mut VecDeque<Datagram>,
+    ) -> Result<(), UpstreamError> {
+        let remote = job.request.key.remote;
+        let payload = job.payload();
+        let failure =
+            match time::timeout(CONNECT_TIMEOUT, self.socket.send_to(payload, remote)).await {
+                Ok(Ok(sent)) if sent == payload.len() => {
+                    job.upload(payload.len());
+                    None
+                }
+                Ok(Ok(_)) => Some(UpstreamError::protocol(
+                    "Incomplete DirectInterface UDP datagram send",
+                )),
+                Ok(Err(error)) => Some(direct_io_error(error)),
+                Err(_) => Some(UpstreamError::timeout("DirectInterface UDP send timed out")),
+            };
+        if let Some(error) = failure {
+            job.fail_with_reason(&error, DIRECT_INTERFACE_FAILED, false);
+            return Err(error);
+        }
+        let dns_id = (remote.port() == 53).then(|| dns_id(payload)).flatten();
+        let sent = Instant::now();
+        if routes.len() == DATAGRAM_LIMIT && !routes.contains_key(&remote) {
+            if let Some((&oldest, _)) = routes.iter().min_by_key(|(_, route)| route.last_sent) {
+                routes.remove(&oldest);
+            }
+        }
+        routes.insert(
+            remote,
+            ReplyRoute {
+                key: job.request.key,
+                address: job.request.address,
+                revision: job.revision,
+                last_sent: sent,
+            },
+        );
+        if pending.len() == DATAGRAM_LIMIT {
+            pending.pop_front();
+        }
+        job.request.bytes = Vec::new();
+        pending.push_back(Datagram { job, dns_id, sent });
+        Ok(())
+    }
+
+    fn receive(
+        packet: &[u8],
+        from: SocketAddrV4,
+        routes: &HashMap<SocketAddrV4, ReplyRoute>,
+        pending: &mut VecDeque<Datagram>,
+        injector: &Injector,
+    ) -> bool {
+        let Some(route) = routes
+            .get(&from)
+            .filter(|route| route.last_sent.elapsed() < IDLE_TIMEOUT)
+        else {
+            return false;
+        };
+        let dns = from.port() == 53;
+        let reply_id = dns_id(packet);
+        if dns && (reply_id.is_none() || packet.get(2).is_none_or(|&flags| flags & 0x80 == 0)) {
+            return false;
+        }
+        let index = pending.iter().position(|datagram| {
+            datagram.job.request.key.remote == from && (!dns || datagram.dns_id == reply_id)
+        });
+        let Some(datagram) = index.and_then(|index| pending.remove(index)) else {
+            if dns {
+                return false;
+            }
+            return match injector.inbound(route.revision, route.address, route.key, packet) {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::debug!(%error, "Could not inject DirectInterface UDP reply");
+                    false
+                }
+            };
+        };
+        let job = datagram.job;
+        job.download(packet.len());
+        match injector.inbound(route.revision, route.address, route.key, packet) {
+            Ok(_) => {
+                job.finish();
+                true
+            }
+            Err(error) => {
+                job.fail(&error.into(), false);
+                false
+            }
+        }
+    }
+}
+
+fn fail_pending(pending: &mut VecDeque<Datagram>, error: &UpstreamError) {
+    for datagram in pending.drain(..) {
+        datagram
+            .job
+            .fail_with_reason(error, DIRECT_INTERFACE_FAILED, false);
+    }
+}
+
+/// Run one DirectInterface session: bind the selected interface, send datagrams
+/// through it and inject matching replies back to the application.
+async fn run_direct_interface(first: Job, mut jobs: mpsc::Receiver<Job>, injector: Injector) {
+    match DirectSession::open(&first.request.proxy).await {
+        Ok(session) => session.run(first, jobs, injector).await,
+        Err(error) if first.request.allow_fallback => {
+            forward_direct(
+                first,
+                &injector,
+                "Fallback direct after DirectInterface failure",
+                error.code,
+            );
+            jobs.close();
+            while let Some(job) = jobs.recv().await {
+                if job.request.allow_fallback {
+                    forward_direct(
+                        job,
+                        &injector,
+                        "Fallback direct after DirectInterface failure",
+                        error.code,
+                    );
+                } else {
+                    job.fail_with_reason(&error, DIRECT_INTERFACE_UNAVAILABLE, false);
+                }
+            }
+        }
+        Err(error) => {
+            first.fail_with_reason(&error, DIRECT_INTERFACE_UNAVAILABLE, true);
+            jobs.close();
+            while let Some(job) = jobs.recv().await {
+                job.fail_with_reason(&error, DIRECT_INTERFACE_UNAVAILABLE, false);
+            }
+        }
+    }
 }
 
 struct Association {
@@ -601,10 +901,14 @@ fn decode_datagram(packet: &[u8]) -> Option<(SocketAddrV4, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::ProxyProtocol;
+    use shared::{ConnectionState, ProxyProtocol};
     use tokio::net::TcpListener;
 
-    use crate::{packet::parse_dns_query_name, upstream::mock_proxy};
+    use crate::{
+        packet::parse_dns_query_name,
+        process::{Decision, Process},
+        upstream::mock_proxy,
+    };
 
     fn dns_query() -> Vec<u8> {
         b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x07example\x03org\x00\x00\x01\x00\x01".to_vec()
@@ -755,5 +1059,349 @@ mod tests {
         let error = result.err().expect("UDP is unsupported");
         assert_eq!(error.io.kind(), io::ErrorKind::Unsupported);
         assert_eq!(error.code, "protocol_error");
+    }
+
+    fn udp_packet(key: FlowKey, payload: &[u8]) -> Vec<u8> {
+        let total = 28 + payload.len();
+        let mut bytes = vec![0; total];
+        bytes[0] = 0x45;
+        bytes[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        bytes[8] = 64;
+        bytes[9] = 17;
+        bytes[12..16].copy_from_slice(&key.local.ip().octets());
+        bytes[16..20].copy_from_slice(&key.remote.ip().octets());
+        bytes[20..22].copy_from_slice(&key.local.port().to_be_bytes());
+        bytes[22..24].copy_from_slice(&key.remote.port().to_be_bytes());
+        bytes[24..26].copy_from_slice(&((total - 20) as u16).to_be_bytes());
+        bytes[28..].copy_from_slice(payload);
+        bytes
+    }
+
+    fn direct_interface_proxy(interface: &str) -> ProxyConfig {
+        let mut proxy = mock_proxy(ProxyProtocol::DirectInterface, 0);
+        proxy.interface_name = Some(interface.into());
+        proxy
+    }
+
+    fn test_injector() -> Injector {
+        let (_revision, changes) = watch::channel(0u64);
+        Injector {
+            divert: Weak::new(),
+            revision: changes,
+        }
+    }
+
+    fn test_job(
+        telemetry: &Arc<Telemetry>,
+        key: FlowKey,
+        proxy: ProxyConfig,
+        path: Path,
+        allow_fallback: bool,
+        payload: &[u8],
+    ) -> Job {
+        let id = telemetry.open_udp(
+            key,
+            &Process::unknown(std::process::id()),
+            &Decision::direct(),
+            true,
+            None,
+            None,
+        );
+        Job {
+            request: Request {
+                id,
+                key,
+                owner: std::process::id(),
+                address: Address::synthetic([0, 0]),
+                bytes: udp_packet(key, payload),
+                proxy,
+                allow_fallback,
+                path,
+            },
+            telemetry: Arc::clone(telemetry),
+            generation: telemetry.health_generation(),
+            revision: 0,
+        }
+    }
+
+    async fn loopback_target() -> (UdpSocket, SocketAddrV4) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap().to_string().parse().unwrap();
+        (socket, address)
+    }
+
+    #[tokio::test]
+    async fn direct_interface_binds_the_selected_address_and_restores_replies() {
+        let source = Ipv4Addr::new(127, 0, 0, 2);
+        let session = DirectSession::bind(source).await.unwrap();
+        let (target, target_addr) = loopback_target().await;
+        let key = FlowKey {
+            local: "192.0.2.3:50000".parse().unwrap(),
+            remote: target_addr,
+        };
+        let telemetry = Telemetry::new(None);
+        let job = test_job(
+            &telemetry,
+            key,
+            direct_interface_proxy("test-loopback"),
+            Path::DirectInterface,
+            false,
+            b"ping",
+        );
+        let mut routes = HashMap::new();
+        let mut pending = VecDeque::new();
+        session.send(job, &mut routes, &mut pending).await.unwrap();
+
+        let mut buffer = [0u8; 64];
+        let (len, from) = time::timeout(Duration::from_secs(2), target.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..len], b"ping");
+        // The datagram leaves through the selected interface address.
+        assert_eq!(from.ip(), source);
+        assert_eq!(from.port(), session.socket.local_addr().unwrap().port());
+
+        target.send_to(b"pong", from).await.unwrap();
+        let (len, from) = time::timeout(
+            Duration::from_secs(2),
+            session.socket.recv_from(&mut buffer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let SocketAddr::V4(from) = from else {
+            panic!("expected an IPv4 reply")
+        };
+        assert!(DirectSession::receive(
+            &buffer[..len],
+            from,
+            &routes,
+            &mut pending,
+            &test_injector()
+        ));
+        assert!(pending.is_empty());
+
+        // The reply is rebuilt as (remote -> app local) before injection.
+        let route = routes.values().next().unwrap();
+        let inbound = build_inbound_udp(route.key.remote, route.key.local, b"pong");
+        let parsed = UdpPacket::parse(&inbound).unwrap();
+        assert_eq!(
+            parsed.key,
+            FlowKey {
+                local: target_addr,
+                remote: key.local
+            }
+        );
+        assert_eq!(parsed.payload, b"pong");
+
+        let snapshot = telemetry.connections(true, Some(1)).remove(0);
+        assert_eq!(snapshot.state, ConnectionState::Closed);
+        assert!(snapshot.error.is_none());
+        assert_eq!((snapshot.bytes_up, snapshot.bytes_down), (4, 4));
+    }
+
+    #[tokio::test]
+    async fn unavailable_direct_interface_fails_or_falls_back_with_diagnostics() {
+        let key = FlowKey {
+            local: "192.0.2.3:50000".parse().unwrap(),
+            remote: "203.0.113.7:123".parse().unwrap(),
+        };
+        let interface = "missing-direct-interface";
+
+        // Without fallback the connection fails with a diagnostic error and code.
+        let telemetry = Telemetry::new(None);
+        let (sender, jobs) = mpsc::channel(1);
+        drop(sender);
+        let job = test_job(
+            &telemetry,
+            key,
+            direct_interface_proxy(interface),
+            Path::DirectInterface,
+            false,
+            b"ping",
+        );
+        run_direct_interface(job, jobs, test_injector()).await;
+        let snapshot = telemetry.connections(true, Some(1)).remove(0);
+        assert_eq!(snapshot.state, ConnectionState::Failed);
+        assert_eq!(
+            snapshot.match_reason.as_deref(),
+            Some("DirectInterface interface unavailable")
+        );
+        assert_eq!(
+            snapshot.failure_code.as_deref(),
+            Some("interface_unavailable")
+        );
+        let error = snapshot.error.expect("diagnostic error");
+        assert!(error.contains(interface), "{error}");
+
+        // With fallback the datagram is reinjected directly and the reason is kept.
+        let telemetry = Telemetry::new(None);
+        let (sender, jobs) = mpsc::channel(1);
+        drop(sender);
+        let job = test_job(
+            &telemetry,
+            key,
+            direct_interface_proxy(interface),
+            Path::DirectInterface,
+            true,
+            b"ping",
+        );
+        run_direct_interface(job, jobs, test_injector()).await;
+        let snapshot = telemetry.connections(true, Some(1)).remove(0);
+        assert_eq!(snapshot.action, RuleAction::Direct);
+        assert_eq!(
+            snapshot.match_reason.as_deref(),
+            Some("Fallback direct after DirectInterface failure")
+        );
+        assert_eq!(
+            snapshot.failure_code.as_deref(),
+            Some("interface_unavailable")
+        );
+        assert_eq!(snapshot.state, ConnectionState::Closed);
+    }
+
+    #[tokio::test]
+    async fn reset_aborts_direct_interface_sessions_and_cleans_telemetry() {
+        let interface = "direct-interface-reset-test";
+        set_interface_override(interface, Ipv4Addr::new(127, 0, 0, 2));
+        let telemetry = Telemetry::new(None);
+        let (relay, dispatch) = Relay::start(Weak::new(), Arc::clone(&telemetry));
+        let (target, target_addr) = loopback_target().await;
+        let key = FlowKey {
+            local: "192.0.2.3:50000".parse().unwrap(),
+            remote: target_addr,
+        };
+        let id = telemetry.open_udp(
+            key,
+            &Process::unknown(std::process::id()),
+            &Decision::direct(),
+            true,
+            None,
+            None,
+        );
+        relay.submit(
+            Request {
+                id,
+                key,
+                owner: std::process::id(),
+                address: Address::synthetic([0, 0]),
+                bytes: udp_packet(key, b"ping"),
+                proxy: direct_interface_proxy(interface),
+                allow_fallback: false,
+                path: Path::DirectInterface,
+            },
+            relay.revision(),
+        );
+        let mut buffer = [0u8; 64];
+        let (len, from) = time::timeout(Duration::from_secs(2), target.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..len], b"ping");
+        assert_eq!(from.ip(), Ipv4Addr::new(127, 0, 0, 2));
+        // The target never replies, so the datagram stays pending in the session.
+        let snapshot = telemetry.connections(true, Some(1)).remove(0);
+        assert_eq!(snapshot.state, ConnectionState::Active);
+        assert_eq!(snapshot.bytes_up, 4);
+
+        relay.reset();
+        let snapshot = time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snapshot = telemetry.connections(true, Some(1)).remove(0);
+                if snapshot.state == ConnectionState::Closed {
+                    break snapshot;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("udp.reset() must abort the session");
+        assert_eq!(snapshot.state, ConnectionState::Closed);
+        assert!(snapshot.error.is_none());
+        dispatch.abort();
+    }
+
+    #[tokio::test]
+    async fn dns_over_tcp_keeps_the_original_private_resolver() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = mock_proxy(ProxyProtocol::Socks5, listener.local_addr().unwrap().port());
+        let resolver: SocketAddrV4 = "192.168.1.1:53".parse().unwrap();
+        let key = FlowKey {
+            local: "192.168.1.12:63000".parse().unwrap(),
+            remote: resolver,
+        };
+        let query = dns_query();
+        let telemetry = Telemetry::new(None);
+        let job = test_job(&telemetry, key, proxy, Path::DnsTcp, false, &query);
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            socks_greeting(&mut stream).await;
+            let mut command = [0; 10];
+            stream.read_exact(&mut command).await.unwrap();
+            // The proxy must be asked for the configured private resolver.
+            assert_eq!(command, [5, 1, 0, 1, 192, 168, 1, 1, 0, 53]);
+            stream
+                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let size = stream.read_u16().await.unwrap();
+            let mut response = vec![0; usize::from(size)];
+            stream.read_exact(&mut response).await.unwrap();
+            assert_eq!(response, query);
+            response[2] |= 0x80;
+            stream.write_u16(size).await.unwrap();
+            stream.write_all(&response).await.unwrap();
+        };
+        let injector = test_injector();
+        time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server, forward_dns(job, &injector))
+        })
+        .await
+        .unwrap();
+        let snapshot = telemetry.connections(true, Some(1)).remove(0);
+        assert_eq!(snapshot.state, ConnectionState::Closed);
+        assert!(snapshot.error.is_none());
+        assert_eq!(snapshot.failure_code, None);
+        assert_eq!(snapshot.bytes_up, query.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn dns_over_tcp_reports_the_upstream_error_without_retrying_public_dns() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = mock_proxy(ProxyProtocol::Socks5, listener.local_addr().unwrap().port());
+        let resolver: SocketAddrV4 = "10.0.0.53:53".parse().unwrap();
+        let key = FlowKey {
+            local: "192.168.1.12:63000".parse().unwrap(),
+            remote: resolver,
+        };
+        let telemetry = Telemetry::new(None);
+        let job = test_job(&telemetry, key, proxy, Path::DnsTcp, false, &dns_query());
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            socks_greeting(&mut stream).await;
+            let mut command = [0; 10];
+            stream.read_exact(&mut command).await.unwrap();
+            assert_eq!(command, [5, 1, 0, 1, 10, 0, 0, 53, 0, 53]);
+            stream
+                .write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+        };
+        let injector = test_injector();
+        time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server, forward_dns(job, &injector))
+        })
+        .await
+        .unwrap();
+        let snapshot = telemetry.connections(true, Some(1)).remove(0);
+        assert_eq!(snapshot.state, ConnectionState::Failed);
+        assert_eq!(snapshot.failure_code.as_deref(), Some("dest_refused"));
+        let error = snapshot.error.expect("upstream error");
+        assert!(error.contains("0x05"), "{error}");
+        // The original resolver is never silently replaced with a public one.
+        assert!(time::timeout(Duration::from_millis(150), listener.accept())
+            .await
+            .is_err());
     }
 }

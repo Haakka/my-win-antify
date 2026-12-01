@@ -576,6 +576,21 @@ impl Policy {
         }
     }
 
+    /// True when the update cannot change how any live flow is routed. Display,
+    /// recording and automation settings are intentionally excluded.
+    pub fn routing_equivalent(&self, other: &Self) -> bool {
+        self.config.active_profile_id == other.config.active_profile_id
+            && self.config.rules == other.config.rules
+            && self.config.proxies == other.config.proxies
+            && self.config.profiles == other.config.profiles
+            && self.config.settings.bypass_lan == other.config.settings.bypass_lan
+            && self.config.settings.bypass_hosts == other.config.settings.bypass_hosts
+            && self.local_ipv4s == other.local_ipv4s
+            && self.upstream == other.upstream
+            && self.upstream_v6 == other.upstream_v6
+            && self.local_proxy_ports == other.local_proxy_ports
+    }
+
     pub fn must_bypass_v4(&self, destination: SocketAddrV4) -> bool {
         let ip = destination.ip();
         ip.is_loopback()

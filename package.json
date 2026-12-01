@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",
+    "test:frontend": "node -e \"import('esbuild').then(async e => { const fs = await import('node:fs'); const os = await import('node:os'); const path = await import('node:path'); const url = await import('node:url'); const out = path.join(os.tmpdir(), 'my-win-antify-frontend-test-' + process.pid + '.mjs'); try { await e.build({ entryPoints: ['src/__tests__/frontendFixes.test.ts'], bundle: true, platform: 'node', format: 'esm', alias: { '@': './src' }, outfile: out }); await import(url.pathToFileURL(out).href); } finally { fs.rmSync(out, { force: true }); } })\"",
     "tauri": "tauri",
     "package": "pwsh -NoProfile -File scripts/package-portable.ps1"
   },

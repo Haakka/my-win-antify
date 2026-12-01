@@ -58,19 +58,9 @@ function enterReorder() {
 }
 
 async function finishReorder() {
-  const next = JSON.parse(JSON.stringify(store.config));
-  const priorityMap = new Map<string, number>();
-  draftRules.value.forEach((r, idx) => {
-    priorityMap.set(r.id, (idx + 1) * 10);
-  });
-  for (const r of next.rules as Rule[]) {
-    const p = priorityMap.get(r.id);
-    if (p !== undefined) {
-      r.priority = p;
-    }
-  }
+  const orderedIds = draftRules.value.map((r) => r.id);
   reordering.value = false;
-  await store.saveConfig(next);
+  await store.reorderRules(orderedIds);
 }
 
 function moveRule(idx: number, delta: number) {

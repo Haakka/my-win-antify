@@ -55,6 +55,17 @@ const _: () = {
 };
 
 impl Address {
+    /// Test hook: an address whose interface data is never consumed without a live handle.
+    #[cfg(test)]
+    pub(crate) fn synthetic(interface: [u32; 2]) -> Self {
+        Self {
+            timestamp: 0,
+            flags: 0,
+            reserved: 0,
+            data: LayerData { network: interface },
+        }
+    }
+
     pub fn outbound(self) -> bool {
         self.flags & (1 << 17) != 0
     }

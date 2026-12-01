@@ -69,20 +69,24 @@ impl PipeClient {
             .ok_or_else(disconnected)?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (reply, response) = oneshot::channel();
-        calls
-            .try_send(Call {
+        // Queueing behind other calls and waiting for the response share a single
+        // deadline: a burst of calls (for example probing every configured proxy at
+        // once) waits for a queue slot instead of failing immediately, while the RPC
+        // as a whole still honours the request timeout.
+        let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        tokio::time::timeout_at(
+            deadline,
+            calls.send(Call {
                 request: IpcRequest { id, request },
                 reply,
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Closed(_) => disconnected(),
-                mpsc::error::TrySendError::Full(_) => {
-                    IpcError::new(IpcErrorCode::Internal, "Core service request queue is full")
-                }
-            })?;
-        let response = tokio::time::timeout(REQUEST_TIMEOUT, response)
+            }),
+        )
+        .await
+        .map_err(|_| request_timed_out())?
+        .map_err(|_| disconnected())?;
+        let response = tokio::time::timeout_at(deadline, response)
             .await
-            .map_err(|_| IpcError::new(IpcErrorCode::Internal, "Core service request timed out"))?
+            .map_err(|_| request_timed_out())?
             .map_err(|_| disconnected())?;
         if response.ok {
             response
@@ -101,6 +105,10 @@ fn disconnected() -> IpcError {
         IpcErrorCode::ServiceDisconnected,
         "Core service is disconnected",
     )
+}
+
+fn request_timed_out() -> IpcError {
+    IpcError::new(IpcErrorCode::Internal, "Core service request timed out")
 }
 
 pub(crate) fn unexpected(message: &str) -> IpcError {
@@ -228,5 +236,47 @@ async fn session(
 fn emit(app: &AppHandle, name: &str, payload: impl serde::Serialize + Clone) {
     if let Err(error) = app.emit(name, payload) {
         tracing::warn!(event = name, %error, "Core event emission failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_request_burst_waits_for_queue_capacity_instead_of_failing() {
+        let (calls, mut queue) = mpsc::channel(MAX_PENDING);
+        let client = Arc::new(PipeClient {
+            connection: Arc::new(Mutex::new(Connection {
+                phase: PipeConnectionState::Connected,
+                calls: Some(calls),
+            })),
+            next: AtomicU64::new(1),
+        });
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..=MAX_PENDING {
+            let client = Arc::clone(&client);
+            requests.spawn(async move { client.request(RpcRequest::Ping).await });
+        }
+        // Nothing drains the transport queue yet, so the request beyond the channel
+        // capacity has to wait for a free slot instead of failing immediately.
+        let queued = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut queued = 0;
+            while queued < MAX_PENDING + 1 {
+                let Some(call) = queue.recv().await else {
+                    break;
+                };
+                // Dropping the call fails the pending request immediately.
+                drop(call);
+                queued += 1;
+            }
+            queued
+        })
+        .await
+        .expect("the request burst never fit into the transport queue");
+        assert_eq!(queued, MAX_PENDING + 1);
+        while let Some(result) = requests.join_next().await {
+            assert!(result.unwrap().is_err());
+        }
     }
 }

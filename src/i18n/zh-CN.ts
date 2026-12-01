@@ -161,7 +161,8 @@ export const zhCN = {
     fallbackDirectHelp:
       "当上游代理连接超时或被拒绝时，自动回退为直连目标服务器；若规则开启了「网络锁」，则优先生效网络锁。",
     allowLan: "可访问私有网络",
-    allowLanHelp: "允许经由该代理转发发往内网 / 局域网私有 IP 段的流量。",
+    allowLanHelp:
+      "即使全局开启「绕过局域网地址」，也允许经由该代理转发发往内网 / 局域网私有 IP 段的流量（显式拦截规则与回环地址仍优先生效）。",
     interface: "网络接口",
     interfacePlaceholder: "请选择网卡...",
     interfaceDirectHelp: "必选：指定用于直连出站的本机物理网卡。",
@@ -395,7 +396,8 @@ export const zhCN = {
     language: "语言 / Language",
     languageDesc: "即时切换应用界面与日期/相对时间显示语言",
     bypassLan: "绕过局域网地址",
-    bypassLanDesc: "127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16 保持直连",
+    bypassLanDesc:
+      "默认使 10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、169.254.0.0/16 及私网 IPv6 直连；关闭本开关或节点开启「可访问私有网络」时可走代理（回环、本机地址与拦截规则不受影响）",
     launchAtLogin: "登录时启动",
     launchAtLoginDesc: "随当前 Windows 用户登录自动启动 MyWinAntify（写入 HKCU Run）",
     autoStart: "启动时开启代理",

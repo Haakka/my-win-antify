@@ -51,6 +51,12 @@ impl Process {
         }
     }
 
+    /// Test hook: a process that is not present in the live process table.
+    #[cfg(test)]
+    pub(crate) fn synthetic(pid: u32, path: &str) -> Self {
+        Self::from_path(pid, None, path.to_owned())
+    }
+
     pub fn app_name(&self) -> String {
         let name = self
             .name
@@ -69,6 +75,24 @@ pub(crate) struct Decision {
     pub proxy: Option<ProxyConfig>,
     pub network_lock: bool,
     pub pending_hosts: Option<Arc<HostPatterns>>,
+    /// Remaining rules and the profile default that stay candidates while a deferred
+    /// destination filter waits for a sniffed domain. A decision is only final once
+    /// `pending_hosts` and `pending` are both clear.
+    pub pending: Option<Arc<PendingRules>>,
+}
+
+/// Ordered fallback chain kept for a decision whose destination filter needs a domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingRules {
+    candidates: Vec<Candidate>,
+    default: Decision,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Candidate {
+    /// `None` means the rule matches any inspected destination.
+    hosts: Option<Arc<HostPatterns>>,
+    decision: Decision,
 }
 
 impl Decision {
@@ -81,10 +105,49 @@ impl Decision {
         }
     }
 
+    /// Finish a decision that was deferred until the connection payload was inspected.
+    /// The first rule (or later candidate) whose destination filter matches wins; when
+    /// nothing matches the profile default applies.
+    pub fn resolve_domain(&self, ip: Ipv4Addr, domain: Option<&str>) -> Decision {
+        let Some(pending) = &self.pending else {
+            // Manually built decisions without a candidate chain keep the legacy
+            // behaviour: a deferred filter that does not match dials directly.
+            if self
+                .pending_hosts
+                .as_ref()
+                .is_some_and(|hosts| !hosts.matches(ip, domain))
+            {
+                return Decision::direct();
+            }
+            return self.finalized();
+        };
+        if self
+            .pending_hosts
+            .as_ref()
+            .is_none_or(|hosts| hosts.matches(ip, domain))
+        {
+            return self.finalized();
+        }
+        pending.resolve(ip, domain)
+    }
+
+    /// A final decision no longer carries a deferred filter or candidate chain.
+    pub fn finalized(&self) -> Decision {
+        if self.pending.is_none() && self.pending_hosts.is_none() {
+            return self.clone();
+        }
+        Decision {
+            pending_hosts: None,
+            pending: None,
+            ..self.clone()
+        }
+    }
+
     pub fn use_direct(&mut self) {
         self.action = RuleAction::Direct;
         self.proxy = None;
         self.pending_hosts = None;
+        self.pending = None;
     }
 
     pub fn direct() -> Self {
@@ -95,8 +158,31 @@ impl Decision {
             proxy: None,
             network_lock: false,
             pending_hosts: None,
+            pending: None,
         }
     }
+}
+
+impl PendingRules {
+    fn resolve(&self, ip: Ipv4Addr, domain: Option<&str>) -> Decision {
+        self.candidates
+            .iter()
+            .find(|candidate| {
+                candidate
+                    .hosts
+                    .as_ref()
+                    .is_none_or(|hosts| hosts.matches(ip, domain))
+            })
+            .map_or_else(
+                || self.default.clone(),
+                |candidate| candidate.decision.clone(),
+            )
+    }
+}
+
+/// Whether the matched upstream proxy is explicitly allowed to reach LAN targets.
+pub(crate) fn proxy_allows_lan(decision: &Decision) -> bool {
+    decision.proxy.as_ref().is_some_and(|proxy| proxy.allow_lan)
 }
 
 pub(crate) struct Rules {
@@ -187,6 +273,7 @@ impl Rules {
                     },
                     network_lock: rule.network_lock,
                     pending_hosts: None,
+                    pending: None,
                 };
                 (Matcher::compile(&rule.matcher), targets, decision)
             })
@@ -239,34 +326,80 @@ impl Rules {
         remote: SocketAddrV4,
         inspected_domain: Option<Option<&str>>,
     ) -> Decision {
-        self.rules
+        let ip = *remote.ip();
+        for (index, (matcher, targets, decision)) in self.rules.iter().enumerate() {
+            if !lineage
+                .iter()
+                .enumerate()
+                .any(|(i, process)| matcher.matches(process, i != 0))
+            {
+                continue;
+            }
+            let pending_hosts = match targets {
+                Some(targets) => match targets.check(ip, remote.port()) {
+                    None => continue,
+                    Some(pending) => pending,
+                },
+                None => None,
+            };
+            if let Some(domain) = inspected_domain {
+                if pending_hosts
+                    .as_ref()
+                    .is_some_and(|hosts| !hosts.matches(ip, domain))
+                {
+                    continue;
+                }
+                return decision.clone();
+            }
+            if pending_hosts.is_none() {
+                return decision.clone();
+            }
+            // The destination filter needs the sniffed domain. Keep the remaining
+            // candidates and the profile default so the relay can finish matching.
+            return Decision {
+                pending_hosts,
+                pending: Some(Arc::new(self.pending_rules(
+                    index,
+                    lineage,
+                    ip,
+                    remote.port(),
+                ))),
+                ..decision.clone()
+            };
+        }
+        self.default.clone()
+    }
+
+    fn pending_rules(
+        &self,
+        index: usize,
+        lineage: &[Process],
+        ip: Ipv4Addr,
+        port: u16,
+    ) -> PendingRules {
+        let candidates = self.rules[index + 1..]
             .iter()
-            .find_map(|(matcher, targets, decision)| {
-                let pending_hosts = match targets {
-                    Some(targets) => targets.check(*remote.ip(), remote.port())?,
-                    None => None,
-                };
-                let pending_hosts = if let Some(domain) = inspected_domain {
-                    if pending_hosts
-                        .as_ref()
-                        .is_some_and(|hosts| !hosts.matches(*remote.ip(), domain))
-                    {
-                        return None;
-                    }
-                    None
-                } else {
-                    pending_hosts
-                };
+            .filter(|(matcher, _, _)| {
                 lineage
                     .iter()
                     .enumerate()
                     .any(|(i, process)| matcher.matches(process, i != 0))
-                    .then(|| Decision {
-                        pending_hosts,
-                        ..decision.clone()
-                    })
             })
-            .unwrap_or_else(|| self.default.clone())
+            .filter_map(|(_, targets, decision)| {
+                let hosts = match targets {
+                    Some(targets) => targets.check(ip, port)?,
+                    None => None,
+                };
+                Some(Candidate {
+                    hosts,
+                    decision: decision.clone(),
+                })
+            })
+            .collect();
+        PendingRules {
+            candidates,
+            default: self.default.clone(),
+        }
     }
 }
 
@@ -358,6 +491,16 @@ impl ProcessCache {
         pids.into_iter()
             .filter_map(|pid| self.lineage(pid).into_iter().next())
             .collect()
+    }
+
+    /// Test hook: preload a synthetic lineage so routing decisions do not depend on
+    /// the live process table.
+    #[cfg(test)]
+    pub(crate) fn seed_lineage(&mut self, lineage: Vec<Process>) {
+        for process in &lineage {
+            self.paths.insert(process.pid, process.clone());
+        }
+        self.refreshed = Some(Instant::now());
     }
 
     pub fn lineage(&mut self, pid: u32) -> Vec<Process> {
@@ -917,6 +1060,96 @@ mod tests {
             assert_eq!(decision.rule_id.as_deref(), Some("next"));
             assert!(decision.pending_hosts.is_none());
         }
+    }
+
+    fn proxy(id: &str) -> ProxyConfig {
+        ProxyConfig {
+            id: id.into(),
+            name: format!("Proxy {id}"),
+            protocol: shared::ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            auth: None,
+            interface_name: None,
+            allow_lan: false,
+            udp_relay: false,
+            skip_tls_verify: false,
+            fallback_direct: false,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn deferred_domain_rules_keep_later_candidates_and_the_profile_default() {
+        let mut config = AppConfig {
+            proxies: vec![proxy("a"), proxy("default")],
+            ..AppConfig::default()
+        };
+        let matcher = RuleMatcher::ProcessName {
+            name: "curl.exe".into(),
+            include_children: false,
+        };
+        let mut first = rule("first", matcher.clone(), 1, RuleAction::Proxy);
+        first.proxy_id = Some("a".into());
+        first.target_hosts = vec!["*.first.example".into()];
+        let mut second = rule("second", matcher.clone(), 2, RuleAction::Block);
+        second.target_hosts = vec!["*.second.example".into()];
+        let third = rule("third", matcher.clone(), 3, RuleAction::Direct);
+        config.rules = vec![first.clone(), second, third];
+        let rules = Rules::compile(&config);
+        let lineage = [Process::from_path(1, None, r"C:\Apps\curl.exe".into())];
+        let remote: SocketAddrV4 = "203.0.113.1:443".parse().unwrap();
+        let deferred = rules.decide(&lineage, remote);
+        assert_eq!(deferred.rule_id.as_deref(), Some("first"));
+        assert!(deferred.pending_hosts.is_some());
+        assert!(deferred.pending.is_some());
+        assert_eq!(
+            deferred
+                .resolve_domain(*remote.ip(), Some("www.first.example"))
+                .rule_id
+                .as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            deferred
+                .resolve_domain(*remote.ip(), Some("www.second.example"))
+                .action,
+            RuleAction::Block
+        );
+        assert_eq!(
+            deferred
+                .resolve_domain(*remote.ip(), Some("www.third.example"))
+                .rule_id
+                .as_deref(),
+            Some("third")
+        );
+        // Without a sniffed domain only the candidate without a destination filter
+        // can match.
+        assert_eq!(
+            deferred
+                .resolve_domain(*remote.ip(), None)
+                .rule_id
+                .as_deref(),
+            Some("third")
+        );
+
+        // Every candidate missing falls back to the profile default proxy.
+        let mut config = AppConfig {
+            proxies: vec![proxy("a"), proxy("default")],
+            rules: vec![first],
+            ..AppConfig::default()
+        };
+        config.profiles[0].default_action = RuleAction::Proxy;
+        config.profiles[0].default_proxy_id = Some("default".into());
+        let rules = Rules::compile(&config);
+        let deferred = rules.decide(&lineage, remote);
+        let resolved = deferred.resolve_domain(*remote.ip(), Some("www.nomatch.example"));
+        assert_eq!(resolved.action, RuleAction::Proxy);
+        assert!(resolved.rule_id.is_none());
+        assert_eq!(
+            resolved.proxy.as_ref().map(|proxy| proxy.id.as_str()),
+            Some("default")
+        );
     }
 
     #[test]

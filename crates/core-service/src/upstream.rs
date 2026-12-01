@@ -250,17 +250,19 @@ pub(crate) async fn connect_proxy(proxy: &ProxyConfig) -> io::Result<TcpStream> 
     Err(last_error)
 }
 
-async fn interface_address(name: &str) -> io::Result<Ipv4Addr> {
+pub(crate) async fn interface_address(name: &str) -> io::Result<Ipv4Addr> {
     let interfaces = tokio::task::spawn_blocking(network_interfaces::list)
         .await
         .map_err(io::Error::other)??;
     let interface = interfaces.into_iter().find(|interface| interface.name == name && interface.is_up)
         .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable,
             format!("Selected proxy interface {name:?} is unavailable or has no active IPv4 address")))?;
-    interface
-        .ipv4
-        .parse()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    interface.ipv4.parse().map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Selected proxy interface {name:?} has no usable IPv4 address: {error}"),
+        )
+    })
 }
 
 async fn connect_bound(source: Ipv4Addr, remote: SocketAddrV4) -> io::Result<TcpStream> {
