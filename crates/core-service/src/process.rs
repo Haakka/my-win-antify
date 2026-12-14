@@ -25,6 +25,7 @@ pub(crate) struct Process {
     parent: Option<u32>,
     pub path: String,
     pub name: String,
+    executable_key: Option<ExecutableKey>,
 }
 
 impl Process {
@@ -34,11 +35,13 @@ impl Process {
             .next()
             .unwrap_or_default()
             .to_owned();
+        let executable_key = (!path.is_empty()).then(|| ExecutableKey::from_path(&path));
         Self {
             pid,
             parent,
             path,
             name,
+            executable_key,
         }
     }
 
@@ -48,6 +51,7 @@ impl Process {
             parent: None,
             path: String::new(),
             name: format!("PID {pid}"),
+            executable_key: None,
         }
     }
 
@@ -191,7 +195,7 @@ pub(crate) struct Rules {
 }
 
 enum Matcher {
-    Path(String, bool),
+    Path(ExecutableKey, bool),
     Name(String, bool),
     Directory(String, bool),
 }
@@ -202,7 +206,7 @@ impl Matcher {
             RuleMatcher::ExecutablePath {
                 path,
                 include_children,
-            } => Self::Path(normalized_path(path), *include_children),
+            } => Self::Path(ExecutableKey::from_path(path), *include_children),
             RuleMatcher::ProcessName {
                 name,
                 include_children,
@@ -219,10 +223,8 @@ impl Matcher {
 
     fn matches(&self, process: &Process, is_child: bool) -> bool {
         match self {
-            Self::Path(path, children) => {
-                (!is_child || *children)
-                    && !process.path.is_empty()
-                    && normalized_path(&process.path) == *path
+            Self::Path(key, children) => {
+                (!is_child || *children) && process.executable_key.as_ref() == Some(key)
             }
             Self::Name(name, children) => {
                 (!is_child || *children) && process.name.to_lowercase() == *name
@@ -400,6 +402,112 @@ impl Rules {
             candidates,
             default: self.default.clone(),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ExecutableKey {
+    Path(String),
+    Versioned {
+        before_version: String,
+        after_version: String,
+    },
+    Package {
+        root: String,
+        family: String,
+        executable: String,
+    },
+}
+
+impl ExecutableKey {
+    pub(crate) fn from_path(path: &str) -> Self {
+        let path = normalized_path(path);
+        Self::packaged(&path)
+            .or_else(|| Self::versioned(&path))
+            .unwrap_or(Self::Path(path))
+    }
+
+    // Only remove a directory's numeric version. Keep the installation root,
+    // channel/platform suffix and complete relative executable path identical.
+    // The saved version may already have been deleted by the updater.
+    fn versioned(path: &str) -> Option<Self> {
+        let (drive, tail) = path.split_once(":\\")?;
+        if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() || !tail.ends_with(".exe")
+        {
+            return None;
+        }
+        let (mut dirs, _) = tail.rsplit_once('\\')?;
+        while let Some((root, dir)) = dirs.rsplit_once('\\') {
+            dirs = root;
+            if matches!(
+                root,
+                "users"
+                    | "program files"
+                    | "program files (x86)"
+                    | "windowsapps"
+                    | "program files\\windowsapps"
+            ) {
+                continue;
+            }
+            let number = dir
+                .strip_prefix("app-")
+                .or_else(|| dir.strip_prefix('v'))
+                .unwrap_or(dir);
+            let version = match number.split_once('-') {
+                Some((version, platform))
+                    if root.ends_with("\\releases") && platform.ends_with("-pc-windows-msvc") =>
+                {
+                    version
+                }
+                Some(_) => continue,
+                None => number,
+            };
+            let mut parts = version.split('.');
+            let min_parts = if number == dir { 3 } else { 2 };
+            if !(min_parts..=4).contains(&parts.clone().count())
+                || !parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            {
+                continue;
+            }
+            let start = drive.len() + 2 + root.len() + 1 + (dir.len() - number.len());
+            return Some(Self::Versioned {
+                before_version: path[..start].to_owned(),
+                after_version: path[start + version.len()..].to_owned(),
+            });
+        }
+        None
+    }
+
+    fn packaged(path: &str) -> Option<Self> {
+        let (drive, tail) = path.split_once(":\\")?;
+        if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() {
+            return None;
+        }
+        let relative_path = tail
+            .strip_prefix("program files\\windowsapps\\")
+            .or_else(|| tail.strip_prefix("windowsapps\\"))?;
+        let (full_name, executable) = relative_path.split_once('\\')?;
+        if full_name.contains('\0') {
+            return None;
+        }
+
+        // Windows can derive the family from an old package directory name even
+        // after that version has been removed. The executable path stays exact within the package.
+        let full_name: Vec<u16> = full_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut family = [0; 65]; // PACKAGE_FAMILY_NAME_MAX_LENGTH plus the terminator.
+        let mut len = family.len() as u32;
+        let result = unsafe {
+            PackageFamilyNameFromFullName(full_name.as_ptr(), &mut len, family.as_mut_ptr())
+        };
+        if result != 0 {
+            return None;
+        }
+
+        Some(Self::Package {
+            root: path[..path.len() - relative_path.len()].to_owned(),
+            family: String::from_utf16(&family[..len as usize - 1]).ok()?,
+            executable: executable.to_owned(),
+        })
     }
 }
 
@@ -622,6 +730,8 @@ extern "system" {
     fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
     fn QueryFullProcessImageNameW(handle: isize, flags: u32, path: *mut u16, len: *mut u32) -> i32;
+    fn PackageFamilyNameFromFullName(full_name: *const u16, len: *mut u32, family: *mut u16)
+        -> i32;
 }
 
 fn snapshot() -> io::Result<HashMap<u32, Entry>> {
@@ -939,6 +1049,126 @@ mod tests {
             priority,
             target_hosts: Vec::new(),
             target_ports: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn upgraded_application_keeps_proxy_lock_and_child_policy() {
+        let mut config = AppConfig::default();
+        let mut gemini = rule(
+            "gemini",
+            RuleMatcher::ExecutablePath {
+                path: r"C:\Users\Alice\AppData\Local\Google\Gemini\app-1.21.1\Gemini.exe".into(),
+                include_children: true,
+            },
+            0,
+            RuleAction::Proxy,
+        );
+        gemini.network_lock = true;
+        config.rules.push(gemini);
+        let remote = "203.0.113.1:443".parse().unwrap();
+        let current = Process::synthetic(
+            10,
+            r"\\?\C:\Users\Alice\AppData\Local\Google\Gemini\app-1.26.0\Gemini.exe",
+        );
+        let child = Process::synthetic(11, r"C:\Apps\helper.exe");
+        let chain = [child, current];
+        let rules = Rules::compile(&config);
+        for processes in [&chain[..], &chain[1..]] {
+            let decision = rules.decide(processes, remote);
+            assert_eq!(decision.rule_id.as_deref(), Some("gemini"));
+            assert_eq!(decision.action, RuleAction::Proxy);
+            assert!(decision.network_lock);
+        }
+        if let RuleMatcher::ExecutablePath {
+            include_children, ..
+        } = &mut config.rules[0].matcher
+        {
+            *include_children = false;
+        }
+        assert_eq!(Rules::compile(&config).decide(&chain, remote).rule_id, None);
+    }
+
+    #[test]
+    fn versioned_paths_preserve_installation_and_relative_executable() {
+        let key = ExecutableKey::from_path;
+        for (old, new) in [
+            (
+                r"C:\Apps\Drive\134.0.1.0\Drive.exe",
+                "c:/apps/drive/135.2.0.1/DRIVE.EXE",
+            ),
+            (
+                r"C:\Apps\Tool\v1.2\bin\tool.exe",
+                r"C:\Apps\Tool\v2.0\bin\tool.exe",
+            ),
+            (
+                r"C:\Tool\releases\0.172.0-x86_64-pc-windows-msvc\codex.exe",
+                r"C:\Tool\releases\1.0.0-x86_64-pc-windows-msvc\codex.exe",
+            ),
+        ] {
+            assert_eq!(key(old), key(new));
+        }
+        let saved = key(r"C:\Apps\Tool\app-1.2.3\tool.exe");
+        for other in [
+            r"C:\Apps\Other\app-2.0.0\tool.exe",
+            r"C:\Apps\Tool\app-2.0.0\helper.exe",
+            r"C:\Apps\Tool\app-2.0.0\bin\tool.exe",
+            r"C:\Apps\Tool\app-2..0\tool.exe",
+            r"C:\Apps\Tool\app-2.0.0-beta\tool.exe",
+            r"C:\Apps\Tool\2.0.0\tool.exe",
+            r"C:\Apps\Tool\tool.exe",
+        ] {
+            assert_ne!(saved, key(other), "{other}");
+        }
+        assert_ne!(
+            key(r"C:\Users\1.2.3\tool.exe"),
+            key(r"C:\Users\2.3.4\tool.exe")
+        );
+    }
+
+    #[test]
+    fn packaged_executable_rule_survives_an_upgrade() {
+        let mut config = AppConfig::default();
+        let old_path = r"\\?\C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13800.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+        config.rules.push(rule(
+            "chatgpt",
+            RuleMatcher::ExecutablePath {
+                path: old_path.into(),
+                include_children: true,
+            },
+            0,
+            RuleAction::Proxy,
+        ));
+        let rules = Rules::compile(&config);
+        let remote = "203.0.113.1:443".parse().unwrap();
+        let upgraded = Process::synthetic(
+            10,
+            r"C:/Program Files/WindowsApps/OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0/app/chatgpt.EXE",
+        );
+        let decision = rules.decide(std::slice::from_ref(&upgraded), remote);
+        assert_eq!(decision.rule_id.as_deref(), Some("chatgpt"));
+        assert_eq!(decision.action, RuleAction::Proxy);
+        let child = Process::synthetic(11, r"C:\Apps\helper.exe");
+        assert_eq!(
+            rules.decide(&[child, upgraded], remote).rule_id.as_deref(),
+            Some("chatgpt"),
+        );
+
+        for path in [
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__8wekyb3d8bbwe\app\ChatGPT.exe",
+            r"C:\Program Files\WindowsApps\Other.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\tools\ChatGPT.exe",
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app\helper.exe",
+            r"C:\Users\Alice\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+            r"C:\Apps\ChatGPT.exe",
+        ] {
+            assert_eq!(
+                rules
+                    .decide(&[Process::synthetic(12, path)], remote)
+                    .rule_id,
+                None,
+                "{path}",
+            );
         }
     }
 

@@ -13,7 +13,7 @@ use shared::{
 };
 
 use crate::{
-    process::{normalized_path, Rules},
+    process::{normalized_path, ExecutableKey, Rules},
     targets::{BypassHosts, Targets},
 };
 
@@ -252,7 +252,7 @@ pub(crate) fn export_rules_json(config: &AppConfig, profile_id: Option<&str>) ->
 
 #[derive(PartialEq, Eq, Hash)]
 enum MatcherTarget {
-    Executable(String),
+    Executable(ExecutableKey),
     Process(String),
     Directory(String),
 }
@@ -268,7 +268,7 @@ impl From<&Rule> for MatcherKey {
     fn from(rule: &Rule) -> Self {
         let target = match &rule.matcher {
             RuleMatcher::ExecutablePath { path, .. } => {
-                MatcherTarget::Executable(normalized_path(path))
+                MatcherTarget::Executable(ExecutableKey::from_path(path))
             }
             RuleMatcher::ProcessName { name, .. } => {
                 MatcherTarget::Process(name.trim().to_lowercase())
@@ -740,6 +740,40 @@ mod tests {
                 .code,
             IpcErrorCode::ValidationFailed,
         );
+    }
+
+    #[test]
+    fn import_skips_an_existing_packaged_executable_rule_from_another_version() {
+        let mut config = AppConfig::default();
+        let existing = Rule {
+            id: "existing".into(),
+            name: "Example app".into(),
+            profile_id: "default".into(),
+            enabled: true,
+            matcher: RuleMatcher::ExecutablePath {
+                path: r"D:\WindowsApps\Contoso.App_1.0.0.0_x64__8wekyb3d8bbwe\App.exe".into(),
+                include_children: false,
+            },
+            action: RuleAction::Direct,
+            proxy_id: None,
+            target_hosts: vec![],
+            target_ports: vec![],
+            priority: 0,
+            network_lock: false,
+        };
+        let newer = Rule {
+            id: "newer".into(),
+            matcher: RuleMatcher::ExecutablePath {
+                path: r"D:\WindowsApps\Contoso.App_2.0.0.0_x64__8wekyb3d8bbwe\App.exe".into(),
+                include_children: false,
+            },
+            ..existing.clone()
+        };
+        config.rules.push(existing);
+        let json = serde_json::to_string(&[newer]).unwrap();
+        let (updated, preview) = import_rules_json(&config, &json, "default").unwrap();
+        assert_eq!(updated.rules, config.rules);
+        assert_eq!(preview.skipped_duplicates, ["Example app"]);
     }
 
     #[test]
