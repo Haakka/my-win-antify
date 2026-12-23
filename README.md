@@ -6,7 +6,7 @@ An unofficial, lightweight Windows per-app proxy tool inspired by **[Antify](htt
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0A7AFF)
 ![Stack](https://img.shields.io/badge/Stack-Rust%20%2B%20WinDivert%20%2B%20Tauri%202%20%2B%20Vue%203-blue)
-![License](https://img.shields.io/badge/License-MIT-green)
+![License](https://img.shields.io/badge/License-MITNC--1.0-red)
 
 > [!IMPORTANT]
 > **Personal Learning Project & Support Official Antify**:
@@ -109,7 +109,7 @@ my-win-antify/
 ├── src/                 # Vue 3 + TypeScript + Tailwind CSS v4 frontend
 ├── vendor/windivert/    # Official precompiled signed WinDivert 2.2.2-A binaries & header
 ├── scripts/             # Portable release packaging script
-├── LICENSE              # MIT License
+├── LICENSE              # MITNC-1.0
 └── THIRD_PARTY_NOTICES.md
 ```
 
@@ -117,7 +117,7 @@ my-win-antify/
 
 ## License, Third-Party Notices & Disclaimer
 
-- Source code is licensed under the **[MIT License](LICENSE)**.
+- Source code is licensed under the **[MITNC-1.0](LICENSE)**.
 - Packet/flow interception uses **WinDivert 2.2.2-A** (Copyright basil00, dual-licensed under LGPL-3.0-or-later or GPL-2.0-or-later). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - **Non-Affiliation**: MyWinAntify is an independent personal learning project and is not affiliated with official **[Antify](https://antifyapp.com)**. Please support the official version!
 - **Disclaimer**: Provided strictly for personal learning, protocol research, and lawful local network debugging. Use at your own risk.

@@ -2,7 +2,7 @@
 name = "my-win-antify"
 version = "0.5.2"
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [lib]
 name = "my_win_antify_lib"

@@ -6,7 +6,7 @@
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0A7AFF)
 ![Stack](https://img.shields.io/badge/Stack-Rust%20%2B%20WinDivert%20%2B%20Tauri%202%20%2B%20Vue%203-blue)
-![License](https://img.shields.io/badge/License-MIT-green)
+![License](https://img.shields.io/badge/License-MITNC--1.0-red)
 
 > [!IMPORTANT]
 > **声明与号召支持正版**：
@@ -110,15 +110,15 @@ my-win-antify/
 ├── src/                 # Vue 3 + TypeScript + Tailwind CSS v4 前端界面
 ├── vendor/windivert/    # WinDivert 2.2.2-A 官方预编译签名二进制与头文件
 ├── scripts/             # 便携版打包脚本
-├── LICENSE              # MIT License
+├── LICENSE              # MITNC-1.0
 └── THIRD_PARTY_NOTICES.md
 ```
 
 ---
 
-## 开源协议、第三方致谢与免责声明
+## 许可协议、第三方致谢与免责声明
 
-- 本项目源码基于 **[MIT License](LICENSE)** 开源。
+- 本项目原创源码适用 **[MITNC-1.0](LICENSE)**。
 - 底层驱动使用了 **WinDivert 2.2.2-A**（Copyright basil00，以 LGPL-3.0-or-later / GPL-2.0-or-later 双许可发布），详情请参阅 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - **非官方声明**：本项目为个人独立学习与仿制作品，与官方 **[Antify](https://antifyapp.com)** 无任何关联；再次号召大家支持官方正版！
 - **免责声明**：本项目仅供个人技术学习、网络协议研究与合法合规的本地调试使用，因使用本项目产生的一切后果由使用者自行承担。

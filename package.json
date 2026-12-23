@@ -1,5 +1,6 @@
 {
   "name": "my-win-antify",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "version": "0.5.2",
   "type": "module",

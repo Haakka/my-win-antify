@@ -9,7 +9,7 @@ resolver = "2"
 [workspace.package]
 version = "0.5.2"
 edition = "2021"
-license = "MIT"
+license-file = "LICENSE"
 
 [workspace.dependencies]
 shared = { path = "crates/shared" }
